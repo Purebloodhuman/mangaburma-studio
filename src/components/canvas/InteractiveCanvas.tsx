@@ -147,6 +147,10 @@ export const InteractiveCanvas: React.FC = () => {
   const [altDown, setAltDown] = useState(false);
   const [peekOriginal, setPeekOriginal] = useState(false);
   const [hideBoxes, setHideBoxes] = useState(false);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [zoomInput, setZoomInput] = useState("100");
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const zoomInputRef = useRef<HTMLInputElement | null>(null);
   const [imgVersion, setImgVersion] = useState(0);
   const [drag, setDrag] = useState<DragAction | null>(null);
   const [cleaningBox, setCleaningBox] = useState(false);
@@ -259,6 +263,78 @@ export const InteractiveCanvas: React.FC = () => {
     setZoom(fitted);
     setPan({ x: 0, y: 0 });
   }, []);
+
+  const fitToWidth = useCallback(() => {
+    const pg = useStudioStore
+      .getState()
+      .project?.pages.find((p) => p.id === useStudioStore.getState().activePageId);
+    if (!pg || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const pad = 48;
+    const fitted = Math.max(0.1, Math.min(4.0, (rect.width - pad) / Math.max(1, pg.width)));
+    hasCustomZoomRef.current = true;
+    setIsFocusing(false);
+    setZoom(fitted);
+    const scaledH = pg.height * fitted;
+    const topY = scaledH > rect.height ? Math.round((scaledH - rect.height) / 2) - 24 : 0;
+    setPan({ x: 0, y: topY });
+  }, []);
+
+  const focusBurmeseInputById = useCallback((regionId: string) => {
+    const st = useStudioStore.getState();
+    st.selectRegion(regionId, "canvas");
+    st.setRightTab("translations");
+    requestAnimationFrame(() => {
+      const safeId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(regionId)
+          : regionId.replace(/"/g, '\\"');
+      const cardEl = document.querySelector(`[data-region-id="${safeId}"]`) as HTMLElement | null;
+      cardEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+      const inputEl = document.querySelector(
+        `[data-burmese-input="${safeId}"]`
+      ) as HTMLTextAreaElement | null;
+      if (inputEl) {
+        inputEl.focus({ preventScroll: true });
+        const len = inputEl.value.length;
+        inputEl.setSelectionRange(len, len);
+      }
+    });
+  }, []);
+
+  const openZoomMenu = () => {
+    setZoomInput(String(Math.round(zoomRef.current * 100)));
+    setZoomMenuOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        requestAnimationFrame(() => {
+          zoomInputRef.current?.focus();
+          zoomInputRef.current?.select();
+        });
+      }
+      return next;
+    });
+  };
+
+  const commitZoomInput = () => {
+    const parsed = parseFloat(zoomInput.replace(/[^0-9.]/g, ""));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const clamped = Math.max(10, Math.min(400, Math.round(parsed)));
+      applyZoom(clamped / 100);
+    }
+    setZoomMenuOpen(false);
+  };
+
+  useEffect(() => {
+    if (!zoomMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (zoomMenuRef.current && !zoomMenuRef.current.contains(e.target as Node)) {
+        setZoomMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [zoomMenuOpen]);
 
   useEffect(() => {
     const st = useStudioStore.getState();
@@ -1434,9 +1510,107 @@ export const InteractiveCanvas: React.FC = () => {
             >
               <MagnifyingGlassMinus size={14} aria-hidden="true" />
             </button>
-            <span className="w-10 text-center text-[11px] font-mono">
-              {Math.round(zoom * 100)}%
-            </span>
+
+            <div ref={zoomMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={openZoomMenu}
+                aria-haspopup="dialog"
+                aria-expanded={zoomMenuOpen}
+                title="Click to type a custom zoom % or pick a zoom preset"
+                className="min-w-[44px] h-6 px-1.5 rounded text-center text-[11px] font-mono hover:bg-[var(--color-secondary)] cursor-pointer transition-colors"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+
+              {zoomMenuOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Zoom percentage and presets"
+                  className="absolute right-0 top-full mt-1.5 z-50 w-44 rounded-xl border studio-card shadow-2xl p-2 space-y-2 studio-enter"
+                >
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      commitZoomInput();
+                    }}
+                    className="flex items-center gap-1"
+                  >
+                    <div className="relative flex-1">
+                      <input
+                        ref={zoomInputRef}
+                        type="text"
+                        inputMode="numeric"
+                        aria-label="Custom zoom percentage"
+                        value={zoomInput}
+                        onChange={(e) => setZoomInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setZoomMenuOpen(false);
+                          }
+                        }}
+                        placeholder="100"
+                        className="w-full h-7 pl-2 pr-5 rounded-md studio-input font-mono text-xs"
+                      />
+                      <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] font-mono studio-muted pointer-events-none">
+                        %
+                      </span>
+                    </div>
+                    <button
+                      type="submit"
+                      className="h-7 px-2 rounded-md bg-[var(--color-brand)] text-zinc-950 font-semibold text-[11px] cursor-pointer hover:opacity-90 transition-opacity"
+                    >
+                      Set
+                    </button>
+                  </form>
+
+                  <div className="grid grid-cols-2 gap-1 pt-1 border-t border-[var(--color-border)]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        fitToScreen();
+                        setZoomMenuOpen(false);
+                      }}
+                      className="px-2 py-1 rounded-md border studio-surface hover:border-[var(--color-brand)] text-[11px] font-medium cursor-pointer transition-colors"
+                    >
+                      Fit Page
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        fitToWidth();
+                        setZoomMenuOpen(false);
+                      }}
+                      className="px-2 py-1 rounded-md border studio-surface hover:border-[var(--color-brand)] text-[11px] font-medium cursor-pointer transition-colors"
+                    >
+                      Fit Width
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1">
+                    {[50, 75, 100, 125, 150, 200].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => {
+                          applyZoom(pct / 100);
+                          setZoomMenuOpen(false);
+                        }}
+                        className={`px-1.5 py-1 rounded-md text-[11px] font-mono cursor-pointer transition-colors ${
+                          Math.round(zoom * 100) === pct
+                            ? "bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] font-bold border border-[var(--color-brand)]/50"
+                            : "hover:bg-[var(--color-secondary)] studio-muted hover:text-[var(--color-foreground)]"
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => applyZoom(zoomRef.current * 1.15)}
@@ -1786,6 +1960,12 @@ export const InteractiveCanvas: React.FC = () => {
                         startY: e.clientY,
                         origBox: { ...reg.box },
                       });
+                    }}
+                    onDoubleClick={(e) => {
+                      if (canvasTool !== "select" || spaceDown) return;
+                      e.stopPropagation();
+                      setDrag(null);
+                      focusBurmeseInputById(reg.id);
                     }}
                     style={{
                       left: reg.box.x * zoom,

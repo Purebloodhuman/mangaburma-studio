@@ -1,4 +1,4 @@
-name: CI & Windows Release
+name: CI & Cross-Platform Release
 
 on:
   push:
@@ -42,10 +42,26 @@ jobs:
           uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
           .venv/Scripts/pytest.exe tests -v
 
-  release-windows:
-    name: Build Windows .exe Installer
+  prepare-release:
+    name: Ensure GitHub Release Exists
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create Release if Missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "MangaBurma Studio $TAG" --generate-notes
+          fi
+
+  release-windows:
+    name: Build Windows Installer (.exe) & Portable (.zip)
+    needs: [test, prepare-release]
+    if: always() && needs.test.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,25 +83,79 @@ jobs:
       - name: Install Frontend Dependencies
         run: npm ci
 
-      - name: Build Standalone ML Sidecar
+      - name: Build Standalone ML Sidecar (Windows)
         working-directory: ml-engine
         run: |
           uv venv .venv --python 3.12
           uv pip install --python .venv/Scripts/python.exe -e . pyinstaller
+          uv pip uninstall --python .venv/Scripts/python.exe onnxruntime
+          uv pip install --python .venv/Scripts/python.exe --reinstall onnxruntime-directml
           .venv/Scripts/python.exe build_sidecar.py
 
-      - name: Build Tauri NSIS Installer
-        run: npm run tauri build
+      - name: Build Tauri NSIS Installer (.exe)
+        run: npm run tauri build -- --bundles nsis
 
-      - name: Upload Installer to GitHub Release
+      - name: Package Portable Windows (.zip)
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "dev" }
+          $stage = "portable_stage/MangaBurma-Studio-$tag-windows-x64-portable"
+          New-Item -ItemType Directory -Force -Path "$stage/resources" | Out-Null
+          Copy-Item "src-tauri/target/release/mangaburma-studio.exe" "$stage/MangaBurma Studio.exe"
+          Copy-Item -Recurse "src-tauri/resources/ml-engine-bin" "$stage/resources/ml-engine-bin"
+          Compress-Archive -Path "$stage" -DestinationPath "MangaBurma-Studio-$tag-windows-x64-portable.zip" -Force
+
+      - name: Upload Windows Assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
           $exe = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
-          if (gh release view $tag 2>$null) {
-            gh release upload $tag $exe.FullName --clobber
-          } else {
-            gh release create $tag $exe.FullName --title "MangaBurma Studio $tag" --generate-notes
-          }
+          $zip = Get-Item "MangaBurma-Studio-$tag-windows-x64-portable.zip"
+          gh release upload $tag $exe.FullName $zip.FullName --clobber
+
+  release-macos:
+    name: Build macOS App (.dmg)
+    needs: [test, prepare-release]
+    if: always() && needs.test.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python & uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: Build Standalone ML Sidecar (macOS)
+        working-directory: ml-engine
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e . pyinstaller
+          .venv/bin/python build_sidecar.py
+
+      - name: Build Tauri macOS Bundle (.dmg)
+        run: npm run tauri build -- --bundles dmg
+
+      - name: Upload macOS DMG to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          DMG=$(find src-tauri/target/release/bundle/dmg -name "*.dmg" | head -n 1)
+          gh release upload "$TAG" "$DMG" --clobber

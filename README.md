@@ -2,10 +2,13 @@
 
 **English → Burmese (Myanmar Unicode) Manga Translator & Typesetting Desktop Studio** built with **Tauri v2 (React 19 + TypeScript + Rust)** and a bundled local **Python FastAPI + ONNX Runtime** vision, cleaning, and export engine.
 
-## Download (Windows)
-Grab the standalone Windows installer (`MangaBurma Studio_0.1.1_x64-setup.exe`) from the [Releases](../../releases) page — no Python or Node.js installation required.
+## Download (Windows & macOS)
+Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
+- **Windows Installer:** `MangaBurma Studio_0.1.2_x64-setup.exe`
+- **Windows Portable (No Install):** `MangaBurma-Studio-v0.1.2-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `MangaBurma Studio_0.1.2_aarch64.dmg`
 
-## Highlights (v0.1.1)
+## Highlights (v0.1.2)
 - **Local-First, Zero Login:** Upload manga images, folders, or ZIP/CBZ chapters with automatic local workspace saving (`project.json`, `originals/`, `cleaned/`, `masks/`).
 - **Hybrid Local Vision + Cloud APIs + Local CLI Agents:**
   - **Local ONNX Pipeline:** English-tuned RapidOCR (`en_PP-OCRv3`), vertical margin & two-column double-bubble splitting, automatic full bubble-interior expansion, dark/inverted speech bubble auto-styling, 3-mode Text Detection Scope (`Dialogue Only`, `Dialogue + Margins`, `All + SFX & Signs`), cover/page exclusion, and DirectML GPU acceleration on Windows.

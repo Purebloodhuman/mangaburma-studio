@@ -36,7 +36,7 @@ from pipeline.inpainter import restore_region_from_original
 from pipeline.orchestrator import orchestrator
 
 
-app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.1")
+app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.2")
 
 app.add_middleware(
     CORSMiddleware,
