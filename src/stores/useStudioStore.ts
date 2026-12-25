@@ -1,0 +1,984 @@
+import { create } from "zustand";
+import { engineApi } from "@/services/api";
+import { getApiKey, getEngineInfo, listSavedKeyProviders } from "@/services/tauri";
+import type {
+  BoundingBox,
+  CanvasTool,
+  CompareMode,
+  DetectionScope,
+  EngineHealth,
+  GlossaryEntry,
+  LocalCliStatus,
+  ModelStatus,
+  ProjectData,
+  ProjectSummary,
+  ProviderId,
+  ProviderMeta,
+  ReasoningEffort,
+  SeriesGlossary,
+  TextRegion,
+  TextStyle,
+  TranslationTone,
+  TranslatorConfig,
+} from "@/types";
+import { DEFAULT_TEXT_STYLE } from "@/types";
+
+const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
+const THEME_STORAGE_KEY = "mangaburma_theme_v1";
+
+function loadTheme(): "dark" | "light" {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+interface SavedProviderPrefs {
+  provider: ProviderId;
+  modelsByProvider: Partial<Record<ProviderId, string>>;
+  effortByProvider: Partial<Record<ProviderId, ReasoningEffort>>;
+  baseUrlsByProvider: Partial<Record<ProviderId, string>>;
+  cliPathsByProvider: Partial<Record<ProviderId, string>>;
+  visionFallback: TranslatorConfig["visionFallback"];
+  visionProvider: ProviderId | null;
+  visionModel: string;
+  batchPages: number;
+  forceCpu: boolean;
+  detectionScope: DetectionScope;
+  keepNamesInEnglish: boolean;
+  maxRetries: number;
+  requestDelaySec: number;
+}
+
+const DEFAULT_PREFS: SavedProviderPrefs = {
+  provider: "gemini",
+  modelsByProvider: {
+    gemini: "gemini-2.5-flash",
+    openai: "gpt-4.1-mini",
+    claude: "claude-sonnet-4-5",
+    openrouter: "google/gemini-2.5-flash",
+    custom: "llama3.1",
+    cli_codex: "",
+    cli_claude: "sonnet",
+    cli_agy: "",
+  },
+  effortByProvider: {
+    gemini: "medium",
+    openai: "medium",
+    claude: "medium",
+    openrouter: "medium",
+    custom: "default",
+    cli_codex: "medium",
+    cli_claude: "medium",
+    cli_agy: "medium",
+  },
+  baseUrlsByProvider: {
+    custom: "http://127.0.0.1:11434/v1",
+  },
+  cliPathsByProvider: {},
+  visionFallback: "auto",
+  visionProvider: null,
+  visionModel: "",
+  batchPages: 1,
+  forceCpu: false,
+  detectionScope: "bubbles_and_margins",
+  keepNamesInEnglish: false,
+  maxRetries: 4,
+  requestDelaySec: 0,
+};
+
+function loadPrefs(): SavedProviderPrefs {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_PREFS,
+      ...parsed,
+      modelsByProvider: { ...DEFAULT_PREFS.modelsByProvider, ...(parsed.modelsByProvider || {}) },
+      effortByProvider: { ...DEFAULT_PREFS.effortByProvider, ...(parsed.effortByProvider || {}) },
+      baseUrlsByProvider: {
+        ...DEFAULT_PREFS.baseUrlsByProvider,
+        ...(parsed.baseUrlsByProvider || {}),
+      },
+      cliPathsByProvider: {
+        ...DEFAULT_PREFS.cliPathsByProvider,
+        ...(parsed.cliPathsByProvider || {}),
+      },
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+function persistPrefs(prefs: SavedProviderPrefs) {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+const seriesSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+interface JobProgressState {
+  active: boolean;
+  jobId: string | null;
+  message: string;
+  stage: string;
+  completed: number;
+  total: number;
+  error: string | null;
+}
+
+interface StudioState {
+  // Bootstrap & engine
+  engineReady: boolean;
+  engineError: string | null;
+  health: EngineHealth | null;
+  providers: ProviderMeta[];
+  localClis: Record<string, LocalCliStatus>;
+  models: ModelStatus[];
+  savedKeyProviders: string[];
+  discoveredModels: Partial<Record<ProviderId, string[]>>;
+  seriesGlossaries: SeriesGlossary[];
+
+  // Projects & active document
+  recentProjects: ProjectSummary[];
+  project: ProjectData | null;
+  activePageId: string | null;
+  selectedRegionId: string | null;
+  selectionSource: "canvas" | "inspector" | "other";
+  selectionSeq: number;
+  imageCacheBust: number;
+
+  // Undo / Redo
+  past: ProjectData[];
+  future: ProjectData[];
+
+  // Workspace UI state
+  theme: "dark" | "light";
+  compareMode: CompareMode;
+  splitRatio: number;
+  canvasTool: CanvasTool;
+  rightTab: "translations" | "style" | "glossary";
+  settingsOpen: boolean;
+  settingsTab: "providers" | "models" | "general";
+  exportOpen: boolean;
+  toast: { type: "info" | "success" | "error"; text: string } | null;
+
+  // Translator preferences
+  prefs: SavedProviderPrefs;
+
+  // Active job
+  job: JobProgressState;
+
+  // Actions
+  bootstrap: () => Promise<void>;
+  refreshModels: () => Promise<void>;
+  refreshProjects: () => Promise<void>;
+  refreshSavedKeys: () => Promise<void>;
+  createAndOpenProject: (name: string, direction?: "rtl" | "ltr") => Promise<ProjectData>;
+  openProject: (projectId: string) => Promise<void>;
+  closeProject: () => void;
+  deleteProject: (projectId: string) => Promise<void>;
+  setActivePage: (pageId: string) => void;
+  selectRegion: (
+    regionId: string | null,
+    source?: "canvas" | "inspector" | "other"
+  ) => void;
+  toggleTheme: () => void;
+  setCompareMode: (mode: CompareMode) => void;
+  setSplitRatio: (ratio: number) => void;
+  setCanvasTool: (tool: CanvasTool) => void;
+  setRightTab: (tab: "translations" | "style" | "glossary") => void;
+  setSettingsOpen: (open: boolean, tab?: "providers" | "models" | "general") => void;
+  setExportOpen: (open: boolean) => void;
+  showToast: (text: string, type?: "info" | "success" | "error") => void;
+
+  // Project mutations (with undo + debounced autosave)
+  applyProjectMutation: (mutator: (draft: ProjectData) => void, recordUndo?: boolean) => void;
+  setProjectFromServer: (project: ProjectData, bumpCache?: boolean) => void;
+  undo: () => void;
+  redo: () => void;
+  updateRegion: (pageId: string, regionId: string, patch: Partial<TextRegion>, recordUndo?: boolean) => void;
+  updateRegionStyle: (pageId: string, regionId: string, patch: Partial<TextStyle>) => void;
+  applyStyleToPage: (pageId: string, patch: Partial<TextStyle>) => void;
+  applyStyleToChapter: (patch: Partial<TextStyle>) => void;
+  addManualRegion: (pageId: string, box: BoundingBox) => TextRegion | null;
+  deleteRegionWithRestore: (pageId: string, regionId: string) => Promise<void>;
+  togglePageExcluded: (pageId: string) => void;
+  setReadingDirection: (dir: "rtl" | "ltr") => void;
+  setTone: (tone: TranslationTone) => void;
+  setKeepNamesInEnglish: (enabled: boolean) => void;
+  setSeriesGlossaryId: (seriesId: string | null) => void;
+  setGlossary: (glossary: GlossaryEntry[]) => void;
+  refreshSeriesGlossaries: () => Promise<void>;
+  createSeriesGlossary: (
+    name: string,
+    entries?: GlossaryEntry[],
+    keepNamesInEnglish?: boolean
+  ) => Promise<SeriesGlossary>;
+  saveSeriesGlossary: (series: SeriesGlossary) => Promise<SeriesGlossary>;
+  deleteSeriesGlossary: (seriesId: string) => Promise<void>;
+  replaceTextInProject: (
+    find: string,
+    replaceWith: string,
+    opts: { field: "burmese" | "english"; scope: "page" | "chapter"; caseSensitive: boolean }
+  ) => { count: number; pageCount: number };
+
+  // Prefs & translation execution
+  updatePrefs: (patch: Partial<SavedProviderPrefs>) => void;
+  setProvider: (provider: ProviderId) => void;
+  setModelForProvider: (provider: ProviderId, model: string) => void;
+  setEffortForProvider: (provider: ProviderId, effort: ReasoningEffort) => void;
+  setBaseUrlForProvider: (provider: ProviderId, baseUrl: string) => void;
+  setCliPathForProvider: (provider: ProviderId, cliPath: string) => void;
+  setDiscoveredModels: (provider: ProviderId, models: string[]) => void;
+  buildActiveTranslatorConfig: () => Promise<TranslatorConfig>;
+  startTranslation: (pageIds: string[], retranslateOnly?: boolean) => Promise<void>;
+  cancelTranslation: () => Promise<void>;
+}
+
+function cloneProject(p: ProjectData): ProjectData {
+  return JSON.parse(JSON.stringify(p)) as ProjectData;
+}
+
+export const useStudioStore = create<StudioState>((set, get) => ({
+  engineReady: false,
+  engineError: null,
+  health: null,
+  providers: [],
+  localClis: {},
+  models: [],
+  savedKeyProviders: [],
+  discoveredModels: {},
+  seriesGlossaries: [],
+
+  recentProjects: [],
+  project: null,
+  activePageId: null,
+  selectedRegionId: null,
+  selectionSource: "other",
+  selectionSeq: 0,
+  imageCacheBust: 1,
+
+  past: [],
+  future: [],
+
+  theme: loadTheme(),
+  compareMode: "translated",
+  splitRatio: 0.5,
+  canvasTool: "select",
+  rightTab: "translations",
+  settingsOpen: false,
+  settingsTab: "providers",
+  exportOpen: false,
+  toast: null,
+
+  prefs: loadPrefs(),
+
+  job: {
+    active: false,
+    jobId: null,
+    message: "",
+    stage: "",
+    completed: 0,
+    total: 0,
+    error: null,
+  },
+
+  bootstrap: async () => {
+    try {
+      const info = await getEngineInfo();
+      engineApi.configure(info);
+
+      // Retry health briefly in case Python sidecar is still finishing import
+      let health: EngineHealth | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 15; attempt++) {
+        try {
+          health = await engineApi.health();
+          break;
+        } catch (err) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      if (!health) {
+        throw lastErr || new Error("Could not connect to local Python ML engine.");
+      }
+
+      const [provRes, projRes, savedKeys, seriesRes] = await Promise.all([
+        engineApi.getProviders(),
+        engineApi.listProjects(),
+        listSavedKeyProviders(),
+        engineApi.listSeriesGlossaries().catch(() => ({ series: [] as SeriesGlossary[] })),
+      ]);
+
+      set({
+        engineReady: true,
+        engineError: null,
+        health,
+        providers: provRes.providers,
+        localClis: provRes.localClis,
+        models: health.models,
+        recentProjects: projRes.projects,
+        savedKeyProviders: savedKeys,
+        seriesGlossaries: seriesRes.series,
+      });
+    } catch (err) {
+      set({
+        engineReady: false,
+        engineError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  refreshModels: async () => {
+    try {
+      const { models } = await engineApi.getModels();
+      set({ models });
+    } catch {
+      // ignore transient errors during polling
+    }
+  },
+
+  refreshProjects: async () => {
+    const { projects } = await engineApi.listProjects();
+    set({ recentProjects: projects });
+  },
+
+  refreshSavedKeys: async () => {
+    const savedKeyProviders = await listSavedKeyProviders();
+    set({ savedKeyProviders });
+  },
+
+  createAndOpenProject: async (name, direction = "rtl") => {
+    const project = await engineApi.createProject(name, direction);
+    set({
+      project,
+      activePageId: project.pages[0]?.id || null,
+      selectedRegionId: null,
+      past: [],
+      future: [],
+    });
+    void get().refreshProjects();
+    return project;
+  },
+
+  openProject: async (projectId) => {
+    const project = await engineApi.getProject(projectId);
+    set({
+      project,
+      activePageId: project.pages[0]?.id || null,
+      selectedRegionId: null,
+      past: [],
+      future: [],
+      imageCacheBust: Date.now(),
+    });
+  },
+
+  closeProject: () => {
+    set({
+      project: null,
+      activePageId: null,
+      selectedRegionId: null,
+      past: [],
+      future: [],
+    });
+    void get().refreshProjects();
+  },
+
+  deleteProject: async (projectId) => {
+    await engineApi.deleteProject(projectId);
+    if (get().project?.id === projectId) {
+      set({ project: null, activePageId: null, selectedRegionId: null });
+    }
+    await get().refreshProjects();
+  },
+
+  setActivePage: (pageId) =>
+    set({ activePageId: pageId, selectedRegionId: null, selectionSource: "other" }),
+  selectRegion: (regionId, source = "other") =>
+    set((s) => ({
+      selectedRegionId: regionId,
+      selectionSource: source,
+      selectionSeq: s.selectionSeq + 1,
+    })),
+  toggleTheme: () => {
+    const next = get().theme === "dark" ? "light" : "dark";
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    set({ theme: next });
+  },
+  setCompareMode: (compareMode) => set({ compareMode }),
+  setSplitRatio: (splitRatio) => set({ splitRatio: Math.max(0.05, Math.min(0.95, splitRatio)) }),
+  setCanvasTool: (canvasTool) => set({ canvasTool }),
+  setRightTab: (rightTab) => set({ rightTab }),
+  setSettingsOpen: (settingsOpen, tab) =>
+    set((s) => ({ settingsOpen, settingsTab: tab || s.settingsTab })),
+  setExportOpen: (exportOpen) => set({ exportOpen }),
+
+  showToast: (text, type = "info") => {
+    set({ toast: { text, type } });
+    setTimeout(() => {
+      if (get().toast?.text === text) {
+        set({ toast: null });
+      }
+    }, 3600);
+  },
+
+  setProjectFromServer: (project, bumpCache = false) => {
+    set((s) => {
+      const stillHasPage = project.pages.some((p) => p.id === s.activePageId);
+      return {
+        project,
+        activePageId: stillHasPage ? s.activePageId : project.pages[0]?.id || null,
+        imageCacheBust: bumpCache ? Date.now() : s.imageCacheBust,
+      };
+    });
+  },
+
+  applyProjectMutation: (mutator, recordUndo = true) => {
+    const current = get().project;
+    if (!current) return;
+    const prevSnapshot = recordUndo ? cloneProject(current) : null;
+    const next = cloneProject(current);
+    mutator(next);
+
+    set((s) => ({
+      project: next,
+      past: prevSnapshot ? [...s.past.slice(-39), prevSnapshot] : s.past,
+      future: prevSnapshot ? [] : s.future,
+    }));
+
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      const latest = get().project;
+      if (latest) {
+        void engineApi.saveProject(latest).catch(() => {});
+      }
+    }, 450);
+  },
+
+  undo: () => {
+    const { past, project, future } = get();
+    if (!past.length || !project) return;
+    const prev = past[past.length - 1];
+    set({
+      project: prev,
+      past: past.slice(0, -1),
+      future: [cloneProject(project), ...future.slice(0, 39)],
+    });
+    void engineApi.saveProject(prev).catch(() => {});
+  },
+
+  redo: () => {
+    const { future, project, past } = get();
+    if (!future.length || !project) return;
+    const next = future[0];
+    set({
+      project: next,
+      future: future.slice(1),
+      past: [...past.slice(-39), cloneProject(project)],
+    });
+    void engineApi.saveProject(next).catch(() => {});
+  },
+
+  updateRegion: (pageId, regionId, patch, recordUndo = true) => {
+    const current = get().project;
+    if (!current) return;
+    const pageIdx = current.pages.findIndex((p) => p.id === pageId);
+    if (pageIdx === -1) return;
+    const page = current.pages[pageIdx];
+    const regIdx = page.regions.findIndex((r) => r.id === regionId);
+    if (regIdx === -1) return;
+
+    // Shallow structural sharing: keep all untouched pages & regions by reference so React.memo skips them!
+    const prevSnapshot = recordUndo ? cloneProject(current) : null;
+    const nextRegion = { ...page.regions[regIdx], ...patch };
+    const nextRegions = page.regions.slice();
+    nextRegions[regIdx] = nextRegion;
+    const nextPage = { ...page, regions: nextRegions };
+    const nextPages = current.pages.slice();
+    nextPages[pageIdx] = nextPage;
+    const nextProject: ProjectData = { ...current, pages: nextPages };
+
+    set((s) => ({
+      project: nextProject,
+      past: prevSnapshot ? [...s.past.slice(-39), prevSnapshot] : s.past,
+      future: prevSnapshot ? [] : s.future,
+    }));
+
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      const latest = get().project;
+      if (latest) {
+        void engineApi.saveProject(latest).catch(() => {});
+      }
+    }, 550);
+  },
+
+  updateRegionStyle: (pageId, regionId, patch) => {
+    const current = get().project;
+    if (!current) return;
+    const page = current.pages.find((p) => p.id === pageId);
+    const reg = page?.regions.find((r) => r.id === regionId);
+    if (!reg) return;
+    get().updateRegion(pageId, regionId, { style: { ...reg.style, ...patch } }, true);
+  },
+
+  applyStyleToPage: (pageId, patch) => {
+    get().applyProjectMutation((draft) => {
+      const page = draft.pages.find((p) => p.id === pageId);
+      if (!page) return;
+      for (const reg of page.regions) {
+        if (!reg.deleted) {
+          reg.style = { ...reg.style, ...patch };
+        }
+      }
+    }, true);
+  },
+
+  applyStyleToChapter: (patch) => {
+    get().applyProjectMutation((draft) => {
+      draft.defaultStyle = { ...draft.defaultStyle, ...patch };
+      for (const page of draft.pages) {
+        for (const reg of page.regions) {
+          if (!reg.deleted) {
+            reg.style = { ...reg.style, ...patch };
+          }
+        }
+      }
+    }, true);
+  },
+
+  addManualRegion: (pageId, box) => {
+    const current = get().project;
+    if (!current) return null;
+    const page = current.pages.find((p) => p.id === pageId);
+    if (!page) return null;
+
+    const newRegion: TextRegion = {
+      id: `${pageId}_m${Date.now().toString(36)}`,
+      order: page.regions.filter((r) => !r.deleted).length + 1,
+      box,
+      englishText: "",
+      burmeseText: "",
+      ocrConfidence: 1.0,
+      regionType: "manual",
+      style: { ...DEFAULT_TEXT_STYLE, ...current.defaultStyle },
+      maskFile: null,
+      deleted: false,
+      needsVisionFallback: false,
+    };
+
+    get().applyProjectMutation((draft) => {
+      const p = draft.pages.find((pg) => pg.id === pageId);
+      if (p) {
+        p.regions.push(newRegion);
+      }
+    }, true);
+    set({ selectedRegionId: newRegion.id, canvasTool: "select" });
+    return newRegion;
+  },
+
+  deleteRegionWithRestore: async (pageId, regionId) => {
+    const proj = get().project;
+    if (!proj) return;
+    const page = proj.pages.find((p) => p.id === pageId);
+    const reg = page?.regions.find((r) => r.id === regionId);
+    if (!reg) return;
+
+    // If the page has a cleaned layer, ask backend to restore original pixels under this box
+    if (page?.cleanedFile) {
+      try {
+        const updated = await engineApi.restoreRegion(proj.id, pageId, regionId);
+        set({
+          project: updated,
+          selectedRegionId: null,
+          imageCacheBust: Date.now(),
+        });
+        get().showToast("Removed text box and restored original artwork.", "info");
+        return;
+      } catch {
+        // Fallback to local soft-delete
+      }
+    }
+
+    get().applyProjectMutation((draft) => {
+      const p = draft.pages.find((pg) => pg.id === pageId);
+      const r = p?.regions.find((item) => item.id === regionId);
+      if (r) r.deleted = true;
+    }, true);
+    set({ selectedRegionId: null });
+  },
+
+  togglePageExcluded: (pageId) => {
+    const current = get().project;
+    if (!current) return;
+    const idx = current.pages.findIndex((p) => p.id === pageId);
+    if (idx === -1) return;
+    const target = current.pages[idx];
+    const nextPages = current.pages.slice();
+    nextPages[idx] = { ...target, excluded: !target.excluded };
+    const nextProject = { ...current, pages: nextPages };
+    set({ project: nextProject });
+    void engineApi.saveProject(nextProject).catch(() => {});
+  },
+
+  setReadingDirection: (readingDirection) => {
+    get().applyProjectMutation((draft) => {
+      draft.readingDirection = readingDirection;
+    }, false);
+  },
+
+  setTone: (tone) => {
+    get().applyProjectMutation((draft) => {
+      draft.tone = tone;
+    }, false);
+  },
+
+  setKeepNamesInEnglish: (keepNamesInEnglish) => {
+    const nextPrefs = { ...get().prefs, keepNamesInEnglish };
+    persistPrefs(nextPrefs);
+    set({ prefs: nextPrefs });
+    if (get().project) {
+      get().applyProjectMutation((draft) => {
+        draft.keepNamesInEnglish = keepNamesInEnglish;
+      }, false);
+    }
+  },
+
+  setSeriesGlossaryId: (seriesGlossaryId) => {
+    get().applyProjectMutation((draft) => {
+      draft.seriesGlossaryId = seriesGlossaryId;
+    }, false);
+  },
+
+  setGlossary: (glossary) => {
+    get().applyProjectMutation((draft) => {
+      draft.glossary = glossary;
+    }, true);
+  },
+
+  refreshSeriesGlossaries: async () => {
+    try {
+      const { series } = await engineApi.listSeriesGlossaries();
+      set({ seriesGlossaries: series });
+    } catch {
+      // ignore transient errors
+    }
+  },
+
+  createSeriesGlossary: async (name, entries = [], keepNamesInEnglish = false) => {
+    const created = await engineApi.createSeriesGlossary({
+      name,
+      entries,
+      keepNamesInEnglish,
+    });
+    set((s) => ({ seriesGlossaries: [created, ...s.seriesGlossaries] }));
+    return created;
+  },
+
+  saveSeriesGlossary: async (series) => {
+    // Update store optimistically for zero-lag typing and debounce backend PUT
+    set((s) => ({
+      seriesGlossaries: s.seriesGlossaries.map((item) => (item.id === series.id ? series : item)),
+    }));
+    const prev = seriesSaveTimers.get(series.id);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      seriesSaveTimers.delete(series.id);
+      void engineApi.updateSeriesGlossary(series).catch(() => {});
+    }, 250);
+    seriesSaveTimers.set(series.id, t);
+    return series;
+  },
+
+  deleteSeriesGlossary: async (seriesId) => {
+    await engineApi.deleteSeriesGlossary(seriesId);
+    set((s) => ({
+      seriesGlossaries: s.seriesGlossaries.filter((item) => item.id !== seriesId),
+    }));
+    if (get().project?.seriesGlossaryId === seriesId) {
+      get().setSeriesGlossaryId(null);
+    }
+  },
+
+  replaceTextInProject: (find, replaceWith, opts) => {
+    const needle = find;
+    if (!needle) return { count: 0, pageCount: 0 };
+    const current = get().project;
+    const activePageId = get().activePageId;
+    if (!current) return { count: 0, pageCount: 0 };
+
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(escaped, opts.caseSensitive ? "g" : "gi");
+
+    let count = 0;
+    const touchedPages = new Set<string>();
+
+    // First dry-check if anything matches so we don't pollute Undo stack on 0 matches
+    for (const pg of current.pages) {
+      if (opts.scope === "page" && pg.id !== activePageId) continue;
+      for (const r of pg.regions) {
+        if (r.deleted) continue;
+        const val = opts.field === "burmese" ? r.burmeseText : r.englishText;
+        const m = val.match(regex);
+        if (m && m.length > 0) {
+          count += m.length;
+          touchedPages.add(pg.id);
+        }
+      }
+    }
+    if (count === 0) return { count: 0, pageCount: 0 };
+
+    get().applyProjectMutation((draft) => {
+      for (const pg of draft.pages) {
+        if (opts.scope === "page" && pg.id !== activePageId) continue;
+        for (const r of pg.regions) {
+          if (r.deleted) continue;
+          if (opts.field === "burmese") {
+            r.burmeseText = r.burmeseText.replace(regex, replaceWith);
+          } else {
+            r.englishText = r.englishText.replace(regex, replaceWith);
+          }
+        }
+      }
+    }, true);
+
+    return { count, pageCount: touchedPages.size };
+  },
+
+  updatePrefs: (patch) => {
+    const next = { ...get().prefs, ...patch };
+    persistPrefs(next);
+    set({ prefs: next });
+  },
+
+  setProvider: (provider) => {
+    const next = { ...get().prefs, provider };
+    persistPrefs(next);
+    set({ prefs: next });
+  },
+
+  setModelForProvider: (provider, model) => {
+    const cur = get().prefs;
+    const next: SavedProviderPrefs = {
+      ...cur,
+      modelsByProvider: { ...cur.modelsByProvider, [provider]: model },
+    };
+    persistPrefs(next);
+    set({ prefs: next });
+  },
+
+  setEffortForProvider: (provider, effort) => {
+    const cur = get().prefs;
+    const next: SavedProviderPrefs = {
+      ...cur,
+      effortByProvider: { ...cur.effortByProvider, [provider]: effort },
+    };
+    persistPrefs(next);
+    set({ prefs: next });
+  },
+
+  setBaseUrlForProvider: (provider, baseUrl) => {
+    const cur = get().prefs;
+    const next: SavedProviderPrefs = {
+      ...cur,
+      baseUrlsByProvider: { ...cur.baseUrlsByProvider, [provider]: baseUrl },
+    };
+    persistPrefs(next);
+    set({ prefs: next });
+  },
+
+  setCliPathForProvider: (provider, cliPath) => {
+    const cur = get().prefs;
+    const next: SavedProviderPrefs = {
+      ...cur,
+      cliPathsByProvider: { ...cur.cliPathsByProvider, [provider]: cliPath },
+    };
+    persistPrefs(next);
+    set({ prefs: next });
+  },
+
+  setDiscoveredModels: (provider, models) => {
+    set((s) => ({
+      discoveredModels: { ...s.discoveredModels, [provider]: models },
+    }));
+  },
+
+  buildActiveTranslatorConfig: async () => {
+    const { prefs } = get();
+    const provider = prefs.provider;
+    const apiKey = provider.startsWith("cli_") ? "" : await getApiKey(provider);
+    const visionApiKey =
+      prefs.visionProvider && !prefs.visionProvider.startsWith("cli_")
+        ? await getApiKey(prefs.visionProvider)
+        : apiKey;
+    return {
+      provider,
+      apiKey,
+      baseUrl: prefs.baseUrlsByProvider[provider] || "",
+      model: prefs.modelsByProvider[provider] || "",
+      reasoningEffort: prefs.effortByProvider[provider] || "medium",
+      cliPath: prefs.cliPathsByProvider[provider] || "",
+      visionFallback: prefs.visionFallback,
+      visionProvider: prefs.visionProvider,
+      visionModel: prefs.visionModel,
+      visionApiKey,
+      batchPages: prefs.batchPages,
+      forceCpu: prefs.forceCpu,
+      detectionScope: prefs.detectionScope || "bubbles_and_margins",
+      keepNamesInEnglish: Boolean(get().project?.keepNamesInEnglish ?? prefs.keepNamesInEnglish),
+      maxRetries: prefs.maxRetries ?? 4,
+      requestDelaySec: prefs.requestDelaySec ?? 0,
+    };
+  },
+
+  startTranslation: async (pageIds, retranslateOnly = false) => {
+    const project = get().project;
+    if (!project || !pageIds.length) return;
+
+    // Flush any unsaved local edits before starting backend pipeline
+    await engineApi.saveProject(project);
+    const translator = await get().buildActiveTranslatorConfig();
+
+    const meta = get().providers.find((p) => p.id === translator.provider);
+    if (meta?.requiresApiKey && !translator.apiKey) {
+      get().showToast(`Add your ${meta.name} API key in Settings first.`, "error");
+      set({ settingsOpen: true, settingsTab: "providers" });
+      return;
+    }
+
+    set({
+      job: {
+        active: true,
+        jobId: null,
+        message: "Starting translation pipeline...",
+        stage: "init",
+        completed: 0,
+        total: pageIds.length,
+        error: null,
+      },
+    });
+
+    try {
+      const { jobId } = await engineApi.startTranslateJob(
+        project.id,
+        pageIds,
+        translator,
+        retranslateOnly
+      );
+      set((s) => ({ job: { ...s.job, jobId } }));
+
+      const es = engineApi.subscribeJobEvents(
+        jobId,
+        async (ev) => {
+          const type = String(ev.type || "");
+          if (type === "stage") {
+            set((s) => ({
+              job: {
+                ...s.job,
+                stage: String(ev.stage || ""),
+                message: String(ev.message || ""),
+              },
+            }));
+          } else if (type === "page_done") {
+            const refreshed = await engineApi.getProject(project.id);
+            get().setProjectFromServer(refreshed, true);
+            set((s) => ({
+              job: {
+                ...s.job,
+                completed: Number(ev.completed || s.job.completed + 1),
+                total: Number(ev.total || s.job.total),
+                message: ev.filename
+                  ? `Finished ${String(ev.filename)} (${Number(ev.completed || s.job.completed + 1)}/${Number(ev.total || s.job.total)})`
+                  : s.job.message,
+              },
+            }));
+          } else if (type === "page_error") {
+            const refreshed = await engineApi.getProject(project.id).catch(() => null);
+            if (refreshed) get().setProjectFromServer(refreshed, true);
+            set((s) => ({
+              job: {
+                ...s.job,
+                completed: Number(ev.completed || s.job.completed + 1),
+                total: Number(ev.total || s.job.total),
+                message: String(ev.message || "Page failed; continuing..."),
+              },
+            }));
+            get().showToast(String(ev.message || "A page failed to translate."), "error");
+          } else if (type === "complete") {
+            es.close();
+            const refreshed = await engineApi.getProject(project.id);
+            get().setProjectFromServer(refreshed, true);
+            set({
+              job: {
+                active: false,
+                jobId: null,
+                message: String(ev.message || "Translation complete."),
+                stage: "done",
+                completed: pageIds.length,
+                total: pageIds.length,
+                error: null,
+              },
+            });
+            get().showToast(String(ev.message || "Translation complete!"), "success");
+          } else if (type === "cancelled") {
+            es.close();
+            set((s) => ({
+              job: { ...s.job, active: false, jobId: null, message: "Cancelled." },
+            }));
+            get().showToast("Translation cancelled.", "info");
+          } else if (type === "error") {
+            es.close();
+            const errText = String(ev.message || "Translation failed.");
+            set((s) => ({
+              job: { ...s.job, active: false, jobId: null, error: errText, message: errText },
+            }));
+            get().showToast(errText, "error");
+            const refreshed = await engineApi.getProject(project.id).catch(() => null);
+            if (refreshed) get().setProjectFromServer(refreshed, true);
+          }
+        },
+        () => {
+          es.close();
+          if (get().job.active) {
+            set((s) => ({
+              job: { ...s.job, active: false, error: "Connection to engine lost." },
+            }));
+          }
+        }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set({
+        job: {
+          active: false,
+          jobId: null,
+          message: msg,
+          stage: "error",
+          completed: 0,
+          total: pageIds.length,
+          error: msg,
+        },
+      });
+      get().showToast(msg, "error");
+    }
+  },
+
+  cancelTranslation: async () => {
+    const jobId = get().job.jobId;
+    if (jobId) {
+      await engineApi.cancelJob(jobId).catch(() => {});
+    }
+  },
+}));

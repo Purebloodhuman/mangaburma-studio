@@ -1,0 +1,48 @@
+import { describe, expect, it } from "vitest";
+import { getRegionQaIssues } from "./regionQa";
+import { DEFAULT_TEXT_STYLE, type TextRegion } from "@/types";
+
+function makeRegion(overrides: Partial<TextRegion> = {}): TextRegion {
+  return {
+    id: "r1",
+    order: 1,
+    box: { x: 100, y: 100, w: 400, h: 300 },
+    englishText: "WHO ARE YOU?!",
+    burmeseText: "မင်း ဘယ်သူလဲ?!",
+    ocrConfidence: 0.95,
+    regionType: "bubble",
+    style: { ...DEFAULT_TEXT_STYLE },
+    maskFile: null,
+    deleted: false,
+    needsVisionFallback: false,
+    ...overrides,
+  };
+}
+
+describe("getRegionQaIssues", () => {
+  it("returns empty list for clean high-confidence Burmese translation", () => {
+    expect(getRegionQaIssues(makeRegion())).toEqual([]);
+  });
+
+  it("flags foreign script leaks and empty translations", () => {
+    const leaked = getRegionQaIssues(makeRegion({ burmeseText: "အလောင်း 吊 လုပ်ထားတယ်" }));
+    expect(leaked.some((i) => i.code === "script_leak")).toBe(true);
+
+    const empty = getRegionQaIssues(makeRegion({ burmeseText: "" }));
+    expect(empty.some((i) => i.code === "empty")).toBe(true);
+  });
+
+  it("respects keepNamesInEnglish without false-flagging English proper names", () => {
+    const withBurmese = makeRegion({ burmeseText: "Yamato က အဲဒီလို ပြောခဲ့တာလား?" });
+    expect(getRegionQaIssues(withBurmese, true)).toEqual([]);
+
+    const pureName = makeRegion({ englishText: "AKAI-SAN!", burmeseText: "Akai-san!" });
+    expect(getRegionQaIssues(pureName, true)).toEqual([]);
+
+    const fullEnglishSentence = makeRegion({
+      englishText: "WHAT ARE YOU DOING HERE RIGHT NOW?",
+      burmeseText: "What are you doing here right now?",
+    });
+    expect(getRegionQaIssues(fullEnglishSentence, true).some((i) => i.code === "untranslated")).toBe(true);
+  });
+});

@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+ml-engine/.venv/
+ml-engine/__pycache__/
+**/__pycache__/
+*.pyc
+*.egg-info/
+
+# Build artifacts & bundled sidecar binaries
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/
+ml-engine/build/
+ml-engine/dist/
+ml-engine/*.spec
+
+# Local runtime data, caches & secrets
+.local_data/
+.models/
+.projects/
+.pytest_cache/
+*.log
+.env
+.env.local

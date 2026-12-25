@@ -1,0 +1,1102 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncGenerator, Optional
+import cv2
+import numpy as np
+
+from core.glossaries import glossary_store, merge_glossaries
+from core.interfaces import OCRResult, TranslationItem
+from core.projects import project_store
+from core.schemas import (
+    BoundingBox,
+    DetectionScope,
+    GlossaryEntry,
+    PageRecord,
+    ProjectData,
+    TextRegion,
+    TextStyle,
+    TranslateJobRequest,
+    TranslatorConfig,
+)
+from llm.base import normalize_myanmar_unicode
+from llm.registry import get_translator
+from llm.retry import sleep_cancellable
+from pipeline.detector import ComicTextDetectorONNX, _estimate_ink_mask_in_crop, sort_reading_order
+from pipeline.inpainter import HybridInpainter, apply_manual_cleanup, restore_region_from_original
+from pipeline.ocr import RapidOCREngine
+
+
+@dataclass
+class TranslationJob:
+    id: str
+    project_id: str
+    status: str = "running"  # running | done | error | cancelled
+    events: list[dict[str, Any]] = field(default_factory=list)
+    subscribers: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def emit(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+
+class PipelineOrchestrator:
+    def __init__(self) -> None:
+        self._detector = ComicTextDetectorONNX()
+        self._ocr = RapidOCREngine()
+        self._inpainter = HybridInpainter()
+        self._jobs: dict[str, TranslationJob] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Per-(project_id, page_id) undo/redo stacks of cleaned PNG snapshots (up to 20 steps)
+        self._cleanup_undo: dict[tuple[str, str], list[bytes]] = {}
+        self._cleanup_redo: dict[tuple[str, str], list[bytes]] = {}
+
+    def _set_force_cpu(self, force_cpu: bool) -> None:
+        if self._detector.force_cpu != force_cpu:
+            self._detector = ComicTextDetectorONNX(force_cpu=force_cpu)
+        if self._inpainter.force_cpu != force_cpu:
+            self._inpainter = HybridInpainter(force_cpu=force_cpu)
+
+    def start_job(self, project_id: str, req: TranslateJobRequest) -> TranslationJob:
+        job_id = uuid.uuid4().hex[:12]
+        job = TranslationJob(id=job_id, project_id=project_id)
+        self._jobs[job_id] = job
+        task = asyncio.create_task(self._run_job(job, req))
+        self._tasks[job_id] = task
+        return job
+
+    def get_job(self, job_id: str) -> Optional[TranslationJob]:
+        return self._jobs.get(job_id)
+
+    def cancel_job(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job:
+            return False
+        job.cancel_event.set()
+        job.status = "cancelled"
+        job.emit({"type": "cancelled", "message": "Translation cancelled by user."})
+        return True
+
+    async def subscribe(self, job_id: str) -> AsyncGenerator[str, None]:
+        job = self._jobs.get(job_id)
+        if not job:
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Job not found'})}\n\n"
+            return
+
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        # Replay past events first so late SSE subscribers never miss state
+        for ev in list(job.events):
+            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        if job.status in ("done", "error", "cancelled"):
+            return
+
+        job.subscribers.append(queue)
+        try:
+            while True:
+                try:
+                    ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    if ev.get("type") in ("complete", "error", "cancelled"):
+                        break
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    if job.status in ("done", "error", "cancelled"):
+                        break
+        finally:
+            if queue in job.subscribers:
+                job.subscribers.remove(queue)
+
+    def _run_vision_for_page(
+        self,
+        project_id: str,
+        page_id: str,
+        page_filename: str,
+        page_original_file: str,
+        reading_direction: str,
+        default_style: TextStyle,
+        job: TranslationJob,
+        scope: DetectionScope = "bubbles_and_margins",
+        emit_stage: bool = True,
+    ) -> tuple[str, list[TextRegion]]:
+        orig_path = project_store.resolve_asset_path(project_id, page_original_file)
+        img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            raise RuntimeError(f"Failed to read page image: {page_filename}")
+
+        img_h, img_w = img_bgr.shape[:2]
+
+        if emit_stage:
+            job.emit(
+                {
+                    "type": "stage",
+                    "pageId": page_id,
+                    "stage": "detect",
+                    "message": f"Detecting text ({scope.replace('_', ' ')}) on {page_filename}...",
+                }
+            )
+        detected = self._detector.detect(img_bgr, ocr_engine=self._ocr, scope=scope)
+        ordered = sort_reading_order(detected, img_w, img_h, direction=reading_direction)
+
+        if emit_stage:
+            job.emit(
+                {
+                    "type": "stage",
+                    "pageId": page_id,
+                    "stage": "ocr",
+                    "message": f"Reading {len(ordered)} English bubble(s) on {page_filename}...",
+                }
+            )
+
+        cleaned_img = img_bgr.copy()
+        pdir = project_store.ensure_dirs(project_id)
+        regions: list[TextRegion] = []
+
+        for idx, det in enumerate(ordered):
+            if job.cancel_event.is_set():
+                raise asyncio.CancelledError()
+
+            x1 = max(0, int(round(det.box.x)))
+            y1 = max(0, int(round(det.box.y)))
+            x2 = min(img_w, int(round(det.box.x + det.box.w)))
+            y2 = min(img_h, int(round(det.box.y + det.box.h)))
+            crop = img_bgr[y1:y2, x1:x2]
+
+            detected_rotation = det.rotation
+            if abs(det.rotation) > 45.0:
+                ocr_res, detected_rotation = self._ocr.recognize_rotated(crop)
+            elif (not det.needs_crop_ocr) and det.ocr_text.strip():
+                # Fast path: reuse crisp OCR text already recognized during full-page detection
+                ocr_res = OCRResult(text=det.ocr_text, confidence=round(det.confidence, 4))
+            else:
+                ocr_res = self._ocr.recognize(crop)
+            region_id = f"{page_id}_r{idx + 1}"
+
+            # Save per-region mask for instant false-positive original-pixel restoration
+            mask_rel = f"masks/{region_id}.png"
+            mask_path = pdir / mask_rel
+            # Pad mask by 6px around bbox to align with restore_region_from_original
+            mx1, my1 = max(0, x1 - 6), max(0, y1 - 6)
+            mx2, my2 = min(img_w, x2 + 6), min(img_h, y2 + 6)
+            padded_mask = np.zeros((my2 - my1, mx2 - mx1), dtype=np.uint8)
+            mh, mw = det.mask.shape[:2]
+            paste_h = min(mh, y2 - y1)
+            paste_w = min(mw, x2 - x1)
+            padded_mask[
+                y1 - my1 : y1 - my1 + paste_h,
+                x1 - mx1 : x1 - mx1 + paste_w,
+            ] = det.mask[:paste_h, :paste_w]
+            cv2.imwrite(str(mask_path), padded_mask)
+
+            # Determine initial style matching bubble brightness and background complexity
+            style = copy.deepcopy(default_style)
+            style.rotation = detected_rotation
+            gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.size else np.array([[255]])
+            bg_med = float(np.median(gray_crop))
+            if gray_crop.shape[0] >= 3 and gray_crop.shape[1] >= 3:
+                border_px = np.concatenate(
+                    [gray_crop[0, :], gray_crop[-1, :], gray_crop[:, 0], gray_crop[:, -1]]
+                )
+                bg_std = float(np.std(border_px))
+            else:
+                bg_std = 0.0
+
+            if bg_med < 95:
+                style.color = "#FAFAFA"
+                style.strokeColor = "#09090B"
+                style.strokeWidth = 2.5
+            elif det.region_type in ("floating", "sfx") and bg_std >= 28.0:
+                # Floating / SFX text sitting over screentones, art, or Japanese katakana:
+                # add a crisp white halo outline so Burmese letters stay sharp & readable!
+                style.color = "#111111"
+                style.strokeColor = "#FFFFFF"
+                style.strokeWidth = 2.8
+            else:
+                style.color = "#111111"
+                style.strokeColor = "#FFFFFF"
+                style.strokeWidth = 0.0
+
+            needs_vision = (not ocr_res.text.strip()) or (ocr_res.confidence < 0.72)
+
+            # Never erase artwork/logos for empty-OCR boxes (prevents white blocks on covers/logos)
+            if ocr_res.text.strip():
+                cleaned_img = self._inpainter.inpaint_region(
+                    cleaned_img, det.box, mask=det.mask, mode="auto"
+                )
+                regions.append(
+                    TextRegion(
+                        id=region_id,
+                        order=idx + 1,
+                        box=det.box,
+                        cleanedBox=det.box.model_copy(),
+                        englishText=ocr_res.text,
+                        burmeseText="",
+                        ocrConfidence=ocr_res.confidence,
+                        regionType=det.region_type,
+                        style=style,
+                        maskFile=mask_rel,
+                        deleted=False,
+                        needsVisionFallback=needs_vision,
+                    )
+                )
+
+        if emit_stage:
+            job.emit(
+                {
+                    "type": "stage",
+                    "pageId": page_id,
+                    "stage": "clean",
+                    "message": f"Cleaned {len(regions)} region(s) on {page_filename}.",
+                }
+            )
+
+        cleaned_rel = f"cleaned/{page_id}.png"
+        cv2.imwrite(str(pdir / cleaned_rel), cleaned_img)
+        return cleaned_rel, regions
+
+    async def _maybe_vision_fallback(
+        self,
+        project: ProjectData,
+        page: PageRecord,
+        region: TextRegion,
+        config: TranslatorConfig,
+    ) -> bool:
+        if config.visionFallback == "off":
+            return False
+        if config.visionFallback == "auto" and not region.needsVisionFallback:
+            return False
+
+        v_provider = config.visionProvider or config.provider
+        if v_provider not in ("gemini", "openai", "claude", "openrouter", "custom"):
+            return False
+
+        v_config = config.model_copy(
+            update={
+                "provider": v_provider,
+                "apiKey": config.visionApiKey or config.apiKey,
+                "model": config.visionModel or config.model,
+            }
+        )
+        translator = get_translator(v_provider)
+        if not hasattr(translator, "vision_ocr_and_translate"):
+            return False
+
+        orig_path = project_store.resolve_asset_path(project.id, page.originalFile)
+        img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            return False
+        h, w = img_bgr.shape[:2]
+        x1 = max(0, int(region.box.x) - 8)
+        y1 = max(0, int(region.box.y) - 8)
+        x2 = min(w, int(region.box.x + region.box.w) + 8)
+        y2 = min(h, int(region.box.y + region.box.h) + 8)
+        crop = img_bgr[y1:y2, x1:x2]
+        ok, buf = cv2.imencode(".png", crop)
+        if not ok:
+            return False
+
+        try:
+            eng, bur = await translator.vision_ocr_and_translate(
+                buf.tobytes(),
+                config=v_config,
+                tone=project.tone,
+                glossary=project.glossary,
+            )
+            if eng:
+                region.englishText = eng
+            if bur:
+                region.burmeseText = bur
+                region.needsVisionFallback = False
+                return True
+        except Exception as exc:
+            print(f"[VisionFallback] Skipped for {region.id}: {exc}")
+        return False
+
+    def _resolve_glossary_and_config(
+        self, project: ProjectData, config: TranslatorConfig
+    ) -> tuple[list[GlossaryEntry], TranslatorConfig]:
+        """Merge linked Series Glossary + chapter glossary and resolve keepNamesInEnglish."""
+        series = glossary_store.get_series(project.seriesGlossaryId)
+        merged = merge_glossaries(series.entries if series else [], project.glossary)
+        keep_names = bool(
+            project.keepNamesInEnglish
+            or config.keepNamesInEnglish
+            or (series.keepNamesInEnglish if series else False)
+        )
+        eff_config = config.model_copy(update={"keepNamesInEnglish": keep_names})
+        return merged, eff_config
+
+    def _build_page_context_jpeg(
+        self,
+        project_id: str,
+        page: PageRecord,
+        numbered_regions: Optional[list[TextRegion]] = None,
+        start_index: int = 1,
+    ) -> Optional[bytes]:
+        """
+        Encode a crisp <=1024px JPEG of the original manga page with numbered #1, #2, ...
+        markers around each target region so multimodal LLMs (Gemini, agy CLI, etc.) can
+        visually verify English lettering and self-correct OCR typos in the same call.
+        """
+        try:
+            orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+            img = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+            if img is None:
+                return None
+            h, w = img.shape[:2]
+            max_side = max(h, w)
+            scale = 1024.0 / float(max_side) if max_side > 1024 else 1.0
+            if scale < 1.0:
+                img = cv2.resize(
+                    img,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+
+            if numbered_regions:
+                sh, sw = img.shape[:2]
+                for idx, reg in enumerate(numbered_regions, start=start_index):
+                    x1 = max(0, min(sw - 1, int(round(reg.box.x * scale))))
+                    y1 = max(0, min(sh - 1, int(round(reg.box.y * scale))))
+                    x2 = max(x1 + 1, min(sw - 1, int(round((reg.box.x + reg.box.w) * scale))))
+                    y2 = max(y1 + 1, min(sh - 1, int(round((reg.box.y + reg.box.h) * scale))))
+                    cv2.rectangle(img, (x1, y1), (x2, y2), (0, 140, 255), 2)
+                    label = f"#{idx}"
+                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                    by1 = max(0, y1 - th - 6)
+                    bx2 = min(sw - 1, x1 + tw + 8)
+                    cv2.rectangle(img, (x1, by1), (bx2, by1 + th + 6), (0, 140, 255), -1)
+                    cv2.putText(
+                        img,
+                        label,
+                        (x1 + 4, by1 + th + 2),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (255, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
+
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+            return buf.tobytes() if ok else None
+        except Exception:
+            return None
+
+    def _build_chapter_context(
+        self,
+        project: ProjectData,
+        current_page: PageRecord,
+        rolling_summary: str = "",
+        include_current_page_lines: bool = False,
+        highlight_region_id: Optional[str] = None,
+    ) -> str:
+        """Assemble chapter title, preceding pages' dialogue, and (for single retranslate) full page context."""
+        parts: list[str] = [f"Manga Chapter: {project.name}"]
+        if rolling_summary.strip():
+            parts.append(f"Previous scene summary: {rolling_summary.strip()}")
+
+        # Pull preceding 1-2 pages' existing dialogue so single-page Translate still has story continuity
+        prev_pages = [p for p in project.pages if p.index < current_page.index][-2:]
+        prev_lines: list[str] = []
+        for pp in prev_pages:
+            lines = [
+                f"  - {r.englishText}" + (f" => {r.burmeseText}" if r.burmeseText else "")
+                for r in pp.regions
+                if not r.deleted and r.englishText.strip()
+            ]
+            if lines:
+                prev_lines.append(f"Previous page ({pp.filename}):\n" + "\n".join(lines[-8:]))
+        if prev_lines:
+            parts.append("\n".join(prev_lines))
+
+        if include_current_page_lines:
+            cur_lines: list[str] = []
+            for idx, r in enumerate([rg for rg in current_page.regions if not rg.deleted], start=1):
+                marker = "  <-- TARGET REGION TO RE-TRANSLATE" if r.id == highlight_region_id else ""
+                cur_lines.append(
+                    f"  #{idx} [{r.regionType}] {r.englishText}"
+                    + (f" (current Burmese: {r.burmeseText})" if r.burmeseText and r.id != highlight_region_id else "")
+                    + marker
+                )
+            if cur_lines:
+                parts.append(
+                    f"Full dialogue sequence on current page ({current_page.filename}) in reading order:\n"
+                    + "\n".join(cur_lines)
+                )
+
+        return "\n\n".join(parts)
+
+    async def _run_job(self, job: TranslationJob, req: TranslateJobRequest) -> None:
+        try:
+            self._set_force_cpu(req.translator.forceCpu)
+            project = project_store.load_project(job.project_id)
+            if req.pageIds:
+                target_ids = set(req.pageIds)
+                # When translating multiple pages, automatically honor `page.excluded` (cover/art pages)
+                skip_excluded = len(req.pageIds) > 1
+                target_pages = [
+                    p
+                    for p in project.pages
+                    if p.id in target_ids and (not skip_excluded or not p.excluded)
+                ]
+            else:
+                target_pages = [p for p in project.pages if not p.excluded]
+
+            total = len(target_pages)
+
+            if total == 0:
+                job.status = "done"
+                job.emit(
+                    {
+                        "type": "complete",
+                        "message": "No non-excluded pages selected.",
+                        "translatedPages": 0,
+                    }
+                )
+                return
+
+            translator = get_translator(req.translator.provider)
+            is_cli = req.translator.provider.startswith("cli_")
+            batch_size = max(1, min(3, req.translator.batchPages if is_cli else 1))
+            context_summary = ""
+            completed = 0
+            failed_pages = 0
+
+            # Pipeline prefetch: while the current chunk waits on the LLM API over the network,
+            # pre-run local vision + cleaning for the next chunk on a single background worker thread!
+            prefetch_task: Optional[asyncio.Task[dict[str, tuple[str, list[TextRegion]]]]] = None
+            prefetch_start: int = -1
+
+            async def _prefetch_chunk(
+                pages_to_prep: list[PageRecord],
+            ) -> dict[str, tuple[str, list[TextRegion]]]:
+                results: dict[str, tuple[str, list[TextRegion]]] = {}
+                for np_page in pages_to_prep:
+                    if job.cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    needs_v = (not req.skipVision) and (
+                        (not req.retranslateOnly) or (not np_page.cleanedFile) or (not np_page.regions)
+                    )
+                    if not needs_v:
+                        continue
+                    cleaned_rel, regs = await asyncio.to_thread(
+                        self._run_vision_for_page,
+                        project.id,
+                        np_page.id,
+                        np_page.filename,
+                        np_page.originalFile,
+                        project.readingDirection,
+                        copy.deepcopy(project.defaultStyle),
+                        job,
+                        req.translator.detectionScope,
+                        False,
+                    )
+                    results[np_page.id] = (cleaned_rel, regs)
+                return results
+
+            # Process in groups of `batch_size` (1 for Cloud APIs, 1-3 for local CLIs)
+            try:
+                for start in range(0, total, batch_size):
+                    if job.cancel_event.is_set():
+                        raise asyncio.CancelledError()
+
+                    # Optional RPM pacing delay between pages (useful for Gemini Free Tier)
+                    if start > 0 and req.translator.requestDelaySec > 0:
+                        job.emit(
+                            {
+                                "type": "stage",
+                                "pageId": target_pages[start].id,
+                                "stage": "pace",
+                                "message": f"Pacing API requests ({req.translator.requestDelaySec:.1f}s cooldown)...",
+                            }
+                        )
+                        await sleep_cancellable(req.translator.requestDelaySec, job.cancel_event)
+
+                    chunk_pages = target_pages[start : start + batch_size]
+
+                    try:
+                        # Consume prefetched vision results if this chunk was pre-computed in background
+                        prefetched_map: dict[str, tuple[str, list[TextRegion]]] = {}
+                        if prefetch_task is not None and prefetch_start == start:
+                            active_prefetch = prefetch_task
+                            prefetch_task = None
+                            prefetch_start = -1
+                            prefetched_map = await active_prefetch
+
+                        # 1. Run local ONNX Vision + OCR + Cleaning for any page not yet prefetched
+                        for page in chunk_pages:
+                            if job.cancel_event.is_set():
+                                raise asyncio.CancelledError()
+                            page.status = "processing"
+                            page.error = None
+                            project_store.save_project(project)
+
+                            if page.id in prefetched_map:
+                                page.cleanedFile, page.regions = prefetched_map[page.id]
+                                project_store.save_project(project)
+                            else:
+                                should_run_vision = (not req.skipVision) and (
+                                    (not req.retranslateOnly)
+                                    or (not page.cleanedFile)
+                                    or (not page.regions)
+                                )
+                                if should_run_vision:
+                                    cleaned_rel, regs = await asyncio.to_thread(
+                                        self._run_vision_for_page,
+                                        project.id,
+                                        page.id,
+                                        page.filename,
+                                        page.originalFile,
+                                        project.readingDirection,
+                                        copy.deepcopy(project.defaultStyle),
+                                        job,
+                                        req.translator.detectionScope,
+                                        True,
+                                    )
+                                    page.cleanedFile = cleaned_rel
+                                    page.regions = regs
+                                    project_store.save_project(project)
+
+                        # 2. Optional Vision-LLM fallback for low-confidence crops
+                        items_to_translate: list[tuple[PageRecord, TextRegion]] = []
+                        for page in chunk_pages:
+                            for reg in page.regions:
+                                if reg.deleted:
+                                    continue
+                                handled_by_vision = await self._maybe_vision_fallback(
+                                    project, page, reg, req.translator
+                                )
+                                if not handled_by_vision and reg.englishText.strip():
+                                    items_to_translate.append((page, reg))
+
+                        # Start background vision prefetch for the NEXT chunk right before awaiting the LLM API!
+                        next_start = start + batch_size
+                        if (
+                            next_start < total
+                            and prefetch_task is None
+                            and not req.skipVision
+                            and not job.cancel_event.is_set()
+                        ):
+                            next_chunk = target_pages[next_start : next_start + batch_size]
+                            prefetch_start = next_start
+                            prefetch_task = asyncio.create_task(_prefetch_chunk(next_chunk))
+
+                        # 3. Context-aware English -> Burmese batch translation (with live retry updates)
+                        if items_to_translate:
+                            page_names = ", ".join(p.filename for p in chunk_pages)
+                            job.emit(
+                                {
+                                    "type": "stage",
+                                    "pageId": chunk_pages[0].id,
+                                    "stage": "translate",
+                                    "message": f"Translating {len(items_to_translate)} bubble(s) ({page_names}) via {req.translator.provider}...",
+                                }
+                            )
+                            batch_items = [
+                                TranslationItem(
+                                    id=reg.id,
+                                    english=reg.englishText,
+                                    region_type=reg.regionType,
+                                )
+                                for _, reg in items_to_translate
+                            ]
+
+                            rich_context = self._build_chapter_context(
+                                project, chunk_pages[0], rolling_summary=context_summary
+                            )
+                            eff_glossary, eff_config = self._resolve_glossary_and_config(
+                                project, req.translator
+                            )
+                            kwargs: dict[str, Any] = {
+                                "items": batch_items,
+                                "config": eff_config,
+                                "tone": project.tone,
+                                "glossary": eff_glossary,
+                                "context_summary": rich_context,
+                                "cancel_event": job.cancel_event,
+                            }
+                            if not is_cli:
+                                kwargs["on_retry"] = lambda msg, pid=chunk_pages[0].id: job.emit(
+                                    {
+                                        "type": "stage",
+                                        "pageId": pid,
+                                        "stage": "retry",
+                                        "message": msg,
+                                    }
+                                )
+                                if len(chunk_pages) == 1 and req.translator.provider in (
+                                    "gemini",
+                                    "openai",
+                                    "claude",
+                                    "openrouter",
+                                ):
+                                    page_jpg = await asyncio.to_thread(
+                                        self._build_page_context_jpeg,
+                                        project.id,
+                                        chunk_pages[0],
+                                        [reg for _, reg in items_to_translate],
+                                    )
+                                    if page_jpg:
+                                        kwargs["page_image_jpeg"] = page_jpg
+                            elif req.translator.provider == "cli_agy":
+                                # Stage numbered page JPEGs into agy's isolated scratch workspace
+                                # so agy visually reads exact bubble lettering and fixes OCR typos!
+                                staged_images: list[tuple[str, bytes]] = []
+                                offset = 1
+                                for p_idx, c_page in enumerate(chunk_pages, start=1):
+                                    c_regs = [reg for pg, reg in items_to_translate if pg.id == c_page.id]
+                                    if not c_regs:
+                                        continue
+                                    p_jpg = await asyncio.to_thread(
+                                        self._build_page_context_jpeg,
+                                        project.id,
+                                        c_page,
+                                        c_regs,
+                                        offset,
+                                    )
+                                    if p_jpg:
+                                        staged_images.append((f"page_{p_idx}.jpg", p_jpg))
+                                    offset += len(c_regs)
+                                if staged_images:
+                                    kwargs["page_images"] = staged_images
+
+                            translated_list, new_summary = await translator.translate_batch(**kwargs)
+                            by_id = {t.id: t.burmese for t in translated_list}
+                            if new_summary:
+                                context_summary = new_summary
+
+                            for _, reg in items_to_translate:
+                                if reg.id in by_id and by_id[reg.id]:
+                                    reg.burmeseText = by_id[reg.id]
+
+                        for page in chunk_pages:
+                            page.status = "review"
+                            completed += 1
+                            project_store.save_project(project)
+                            job.emit(
+                                {
+                                    "type": "page_done",
+                                    "pageId": page.id,
+                                    "filename": page.filename,
+                                    "completed": completed,
+                                    "total": total,
+                                    "regionCount": len([r for r in page.regions if not r.deleted]),
+                                }
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as page_exc:
+                        # Isolate single-page failure so remaining pages in Translate All still complete!
+                        for page in chunk_pages:
+                            page.status = "error"
+                            page.error = str(page_exc)
+                            failed_pages += 1
+                            completed += 1
+                            project_store.save_project(project)
+                            job.emit(
+                                {
+                                    "type": "page_error",
+                                    "pageId": page.id,
+                                    "filename": page.filename,
+                                    "completed": completed,
+                                    "total": total,
+                                    "message": f"{page.filename} failed: {page_exc}",
+                                }
+                            )
+                        # If only 1 page was requested, surface as job error
+                        if total == 1:
+                            raise
+            finally:
+                if prefetch_task is not None and not prefetch_task.done():
+                    prefetch_task.cancel()
+                    try:
+                        await prefetch_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+            succeeded = total - failed_pages
+            done_msg = (
+                f"Translated {succeeded} page(s) ready for review."
+                if failed_pages == 0
+                else f"Finished: {succeeded} translated, {failed_pages} failed (click failed page to retry)."
+            )
+            job.status = "done"
+            job.emit(
+                {
+                    "type": "complete",
+                    "message": done_msg,
+                    "translatedPages": succeeded,
+                    "failedPages": failed_pages,
+                }
+            )
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            job.emit({"type": "cancelled", "message": "Translation cancelled."})
+        except Exception as exc:
+            job.status = "error"
+            try:
+                project = project_store.load_project(job.project_id)
+                for p in project.pages:
+                    if p.status == "processing":
+                        p.status = "error"
+                        p.error = str(exc)
+                project_store.save_project(project)
+            except Exception:
+                pass
+            job.emit({"type": "error", "message": str(exc)})
+
+    async def retranslate_region(
+        self,
+        project_id: str,
+        page_id: str,
+        region_id: str,
+        config: TranslatorConfig,
+        english_override: Optional[str] = None,
+        use_vision_ocr: bool = False,
+    ) -> TextRegion:
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+        region = next((r for r in page.regions if r.id == region_id), None)
+        if not region:
+            raise FileNotFoundError(f"Region not found: {region_id}")
+
+        if english_override is not None:
+            region.englishText = english_override.strip()
+
+        if use_vision_ocr:
+            v_config = config.model_copy(update={"visionFallback": "always"})
+            ok = await self._maybe_vision_fallback(project, page, region, v_config)
+            if ok:
+                project_store.save_project(project)
+                return region
+
+        if not region.englishText.strip():
+            raise ValueError("Region has no English text to translate.")
+
+        translator = get_translator(config.provider)
+        eff_glossary, eff_config = self._resolve_glossary_and_config(project, config)
+        rich_context = self._build_chapter_context(
+            project,
+            page,
+            include_current_page_lines=True,
+            highlight_region_id=region.id,
+        )
+        kwargs: dict[str, Any] = {
+            "items": [
+                TranslationItem(
+                    id=region.id,
+                    english=region.englishText,
+                    region_type=region.regionType,
+                )
+            ],
+            "config": eff_config,
+            "tone": project.tone,
+            "glossary": eff_glossary,
+            "context_summary": rich_context,
+        }
+        if config.provider in ("gemini", "openai", "claude", "openrouter"):
+            page_jpg = await asyncio.to_thread(
+                self._build_page_context_jpeg, project.id, page, [region]
+            )
+            if page_jpg:
+                kwargs["page_image_jpeg"] = page_jpg
+        elif config.provider == "cli_agy":
+            page_jpg = await asyncio.to_thread(
+                self._build_page_context_jpeg, project.id, page, [region]
+            )
+            if page_jpg:
+                kwargs["page_images"] = [("page_1.jpg", page_jpg)]
+
+        translated, _ = await translator.translate_batch(**kwargs)
+        if translated and translated[0].burmese:
+            region.burmeseText = normalize_myanmar_unicode(translated[0].burmese)
+        project_store.save_project(project)
+        return region
+
+    def _push_cleanup_snapshot(
+        self, project_id: str, page_id: str, cleaned_path: Path, orig_bgr: np.ndarray
+    ) -> int:
+        key = (project_id, page_id)
+        undo_stack = self._cleanup_undo.setdefault(key, [])
+        if cleaned_path.exists():
+            prev_bytes = cleaned_path.read_bytes()
+        else:
+            ok, buf = cv2.imencode(".png", orig_bgr)
+            prev_bytes = buf.tobytes() if ok else b""
+        if prev_bytes:
+            undo_stack.append(prev_bytes)
+            if len(undo_stack) > 20:
+                del undo_stack[:-20]
+        # Any new edit clears the redo branch
+        self._cleanup_redo[key] = []
+        return len(undo_stack)
+
+    def get_cleanup_history_depth(self, project_id: str, page_id: str) -> tuple[int, int]:
+        key = (project_id, page_id)
+        return len(self._cleanup_undo.get(key) or []), len(self._cleanup_redo.get(key) or [])
+
+    def clean_manual_region(
+        self,
+        project_id: str,
+        page_id: str,
+        box: BoundingBox,
+        mode: str = "auto",
+        region_id: Optional[str] = None,
+        restore_previous: bool = True,
+    ) -> tuple[PageRecord, int, int]:
+        """
+        Clean (or re-clean after moving/resizing) a selected text region.
+        When `restore_previous` is True for an existing region, restores original pixels
+        from the old cleaned position first (bringing back any accidentally cleaned face/art)
+        and then cleans strictly inside the newly adjusted box.
+        """
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+
+        pdir = project_store.ensure_dirs(project_id)
+        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+        cleaned_path = pdir / cleaned_rel
+
+        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if orig_bgr is None:
+            raise RuntimeError("Failed to load original page image")
+
+        # Snapshot current cleaned layer for Undo/Redo BEFORE modifying pixels
+        self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+
+        target_reg = next((r for r in page.regions if r.id == region_id), None) if region_id else None
+
+        # Step 1: If re-cleaning an adjusted existing box, restore original art from old cleaned area first!
+        if restore_previous and target_reg is not None and cleaned_path.exists():
+            old_box = target_reg.cleanedBox or target_reg.box
+            old_mask_path = (
+                project_store.resolve_asset_path(project_id, target_reg.maskFile)
+                if target_reg.maskFile
+                else None
+            )
+            restore_region_from_original(orig_path, cleaned_path, old_box, old_mask_path)
+
+        base_bgr = (
+            cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+            if cleaned_path.exists()
+            else orig_bgr.copy()
+        )
+        if base_bgr is None:
+            base_bgr = orig_bgr.copy()
+
+        # Step 2: Clean strictly inside the newly positioned/sized box
+        h, w = base_bgr.shape[:2]
+        x1 = max(0, int(round(box.x)))
+        y1 = max(0, int(round(box.y)))
+        x2 = min(w, int(round(box.x + box.w)))
+        y2 = min(h, int(round(box.y + box.h)))
+        crop = base_bgr[y1:y2, x1:x2]
+        new_mask, _ = _estimate_ink_mask_in_crop(crop)
+
+        cleaned = self._inpainter.inpaint_region(base_bgr, box, mask=new_mask, mode=mode)
+        cv2.imwrite(str(cleaned_path), cleaned)
+        page.cleanedFile = cleaned_rel
+
+        if target_reg is not None:
+            target_reg.box = box.model_copy()
+            target_reg.cleanedBox = box.model_copy()
+            # Save updated padded mask so future adjustments/restores stay accurate
+            mask_rel = target_reg.maskFile or f"masks/{target_reg.id}.png"
+            mask_path = pdir / mask_rel
+            mx1, my1 = max(0, x1 - 6), max(0, y1 - 6)
+            mx2, my2 = min(w, x2 + 6), min(h, y2 + 6)
+            padded_mask = np.zeros((max(1, my2 - my1), max(1, mx2 - mx1)), dtype=np.uint8)
+            mh, mw = new_mask.shape[:2]
+            paste_h = min(mh, max(0, y2 - y1))
+            paste_w = min(mw, max(0, x2 - x1))
+            if paste_h > 0 and paste_w > 0:
+                padded_mask[
+                    y1 - my1 : y1 - my1 + paste_h,
+                    x1 - mx1 : x1 - mx1 + paste_w,
+                ] = new_mask[:paste_h, :paste_w]
+            cv2.imwrite(str(mask_path), padded_mask)
+            target_reg.maskFile = mask_rel
+
+            # Also run local OCR if englishText is empty (e.g., freshly drawn Add Box)
+            if not target_reg.englishText.strip():
+                orig_crop = orig_bgr[y1:y2, x1:x2]
+                ocr_res = self._ocr.recognize(orig_crop)
+                target_reg.englishText = ocr_res.text
+                target_reg.ocrConfidence = ocr_res.confidence
+
+        project_store.save_project(project)
+        project_store.invalidate_previews(project_id, cleaned_rel)
+        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+        return page, u_depth, r_depth
+
+    def restore_region_art_only(
+        self,
+        project_id: str,
+        page_id: str,
+        region_id: str,
+    ) -> tuple[PageRecord, int, int]:
+        """Restore original pixels under a region WITHOUT deleting the region or its Burmese text."""
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+        region = next((r for r in page.regions if r.id == region_id), None)
+        if not region:
+            raise FileNotFoundError(f"Region not found: {region_id}")
+
+        pdir = project_store.ensure_dirs(project_id)
+        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if orig_bgr is None:
+            raise RuntimeError("Failed to load original page image")
+
+        if page.cleanedFile:
+            cleaned_path = pdir / page.cleanedFile
+            if cleaned_path.exists():
+                self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+                old_box = region.cleanedBox or region.box
+                mask_path = (
+                    project_store.resolve_asset_path(project_id, region.maskFile)
+                    if region.maskFile
+                    else None
+                )
+                restore_region_from_original(orig_path, cleaned_path, old_box, mask_path)
+                # Also restore inside current box if user moved it slightly
+                if region.cleanedBox is not None:
+                    restore_region_from_original(orig_path, cleaned_path, region.box, None)
+                project_store.invalidate_previews(project_id, page.cleanedFile)
+
+        region.cleanedBox = None
+        project_store.save_project(project)
+        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+        return page, u_depth, r_depth
+
+    def apply_manual_cleanup(
+        self,
+        project_id: str,
+        page_id: str,
+        shape: str = "brush",
+        mode: str = "white",
+        points: Optional[list[tuple[float, float]]] = None,
+        radius: float = 20.0,
+        box: Optional[BoundingBox] = None,
+    ) -> tuple[PageRecord, int, int]:
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+
+        pdir = project_store.ensure_dirs(project_id)
+        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+        cleaned_path = pdir / cleaned_rel
+
+        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if orig_bgr is None:
+            raise RuntimeError("Failed to load original page image")
+
+        base_bgr = (
+            cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+            if cleaned_path.exists()
+            else orig_bgr.copy()
+        )
+        if base_bgr is None:
+            base_bgr = orig_bgr.copy()
+
+        self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+
+        updated_bgr = apply_manual_cleanup(
+            orig_bgr=orig_bgr,
+            cleaned_bgr=base_bgr,
+            shape=shape,
+            mode=mode,
+            points=points,
+            radius=radius,
+            box=box,
+            inpainter=self._inpainter,
+        )
+        cv2.imwrite(str(cleaned_path), updated_bgr)
+        page.cleanedFile = cleaned_rel
+        project_store.save_project(project)
+        project_store.invalidate_previews(project_id, cleaned_rel)
+        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+        return page, u_depth, r_depth
+
+    def undo_manual_cleanup(self, project_id: str, page_id: str) -> tuple[PageRecord, int, int]:
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+
+        key = (project_id, page_id)
+        undo_stack = self._cleanup_undo.get(key) or []
+        if not undo_stack:
+            u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+            return page, u_depth, r_depth
+
+        pdir = project_store.ensure_dirs(project_id)
+        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+        cleaned_path = pdir / cleaned_rel
+
+        # Save current state onto Redo stack before restoring previous snapshot
+        if cleaned_path.exists():
+            redo_stack = self._cleanup_redo.setdefault(key, [])
+            redo_stack.append(cleaned_path.read_bytes())
+            if len(redo_stack) > 20:
+                del redo_stack[:-20]
+
+        prev_bytes = undo_stack.pop()
+        cleaned_path.write_bytes(prev_bytes)
+        page.cleanedFile = cleaned_rel
+        project_store.save_project(project)
+        project_store.invalidate_previews(project_id, cleaned_rel)
+        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+        return page, u_depth, r_depth
+
+    def redo_manual_cleanup(self, project_id: str, page_id: str) -> tuple[PageRecord, int, int]:
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+
+        key = (project_id, page_id)
+        redo_stack = self._cleanup_redo.get(key) or []
+        if not redo_stack:
+            u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+            return page, u_depth, r_depth
+
+        pdir = project_store.ensure_dirs(project_id)
+        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+        cleaned_path = pdir / cleaned_rel
+
+        # Save current state back onto Undo stack before re-applying Redo snapshot
+        if cleaned_path.exists():
+            undo_stack = self._cleanup_undo.setdefault(key, [])
+            undo_stack.append(cleaned_path.read_bytes())
+            if len(undo_stack) > 20:
+                del undo_stack[:-20]
+
+        next_bytes = redo_stack.pop()
+        cleaned_path.write_bytes(next_bytes)
+        page.cleanedFile = cleaned_rel
+        project_store.save_project(project)
+        project_store.invalidate_previews(project_id, cleaned_rel)
+        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+        return page, u_depth, r_depth
+
+
+orchestrator = PipelineOrchestrator()

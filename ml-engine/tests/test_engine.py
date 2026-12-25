@@ -1,0 +1,718 @@
+from __future__ import annotations
+
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.interfaces import DetectedRegion, TranslatedItem, TranslationItem
+from core.projects import ProjectStore, natural_sort_key
+from core.schemas import BoundingBox, ExportConfig, PageRecord, TranslatorConfig
+from exporter.cbz import export_cbz
+from exporter.epub import export_epub
+from exporter.images_zip import export_images_folder, export_images_zip
+from exporter.pdf import export_pdf
+from exporter.vertical_strip import export_vertical_strip
+from llm.base import (
+    clamp_effort,
+    find_foreign_script_leaks,
+    find_translation_quality_issues,
+    normalize_myanmar_unicode,
+    parse_translation_response,
+)
+from llm.retry import RetryableAPIError, parse_retry_after_seconds, run_with_retries
+from main import app
+from pipeline.detector import (
+    ComicTextDetectorONNX,
+    _split_multicolumn_group,
+    deduplicate_detections,
+    resolve_adjacent_overlaps,
+    sort_reading_order,
+)
+from pipeline.inpainter import HybridInpainter, apply_manual_cleanup, restore_region_from_original
+from pipeline.ocr import RapidOCREngine
+
+
+def make_synthetic_manga_page(width: int = 800, height: int = 1100) -> bytes:
+    """Create a realistic black-and-white manga test page with two crisp speech bubbles."""
+    im = Image.new("RGB", (width, height), (215, 215, 215))
+    draw = ImageDraw.Draw(im)
+    # Panel border
+    draw.rectangle([30, 30, width - 30, height - 30], outline=(20, 20, 20), width=5)
+
+    # Top-right speech bubble (RTL #1)
+    draw.ellipse([430, 80, 740, 270], fill=(255, 255, 255), outline=(15, 15, 15), width=4)
+    # Bottom-left speech bubble (RTL #2)
+    draw.ellipse([70, 520, 390, 720], fill=(255, 255, 255), outline=(15, 15, 15), width=4)
+
+    # Render crisp English uppercase manga lettering with OpenCV for guaranteed readability
+    arr = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
+    cv2.putText(arr, "HELLO", (510, 160), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (15, 15, 15), 3, cv2.LINE_AA)
+    cv2.putText(arr, "FRIEND!", (495, 215), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (15, 15, 15), 3, cv2.LINE_AA)
+
+    cv2.putText(arr, "ARE YOU", (130, 605), cv2.FONT_HERSHEY_SIMPLEX, 1.25, (15, 15, 15), 3, cv2.LINE_AA)
+    cv2.putText(arr, "READY?", (145, 660), cv2.FONT_HERSHEY_SIMPLEX, 1.25, (15, 15, 15), 3, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", arr)
+    assert ok
+    return buf.tobytes()
+
+
+def test_natural_sorting():
+    names = ["page_10.png", "page_2.png", "page_1.png", "page_20.png"]
+    assert sorted(names, key=natural_sort_key) == [
+        "page_1.png",
+        "page_2.png",
+        "page_10.png",
+        "page_20.png",
+    ]
+
+
+def test_myanmar_response_parsing_and_cli_envelopes():
+    # Direct JSON
+    direct = json.dumps(
+        {
+            "translations": [{"id": "r1", "burmese": "မင်္ဂလာပါ သူငယ်ချင်း!"}],
+            "summary": "Greeting scene",
+        },
+        ensure_ascii=False,
+    )
+    items, summary = parse_translation_response(direct, ["r1"])
+    assert items[0].burmese == normalize_myanmar_unicode("မင်္ဂလာပါ သူငယ်ချင်း!")
+    assert summary == "Greeting scene"
+
+    # Claude CLI structured_output envelope
+    claude_env = json.dumps(
+        {
+            "type": "result",
+            "structured_output": {
+                "translations": [{"id": "r1", "burmese": "အဆင်သင့်ဖြစ်ပြီလား?"}],
+                "summary": "Battle starts",
+            },
+        },
+        ensure_ascii=False,
+    )
+    items2, summary2 = parse_translation_response(claude_env, ["r1"])
+    assert items2[0].burmese == "အဆင်သင့်ဖြစ်ပြီလား?"
+    assert summary2 == "Battle starts"
+
+    # Effort clamping across providers
+    assert clamp_effort("max", ["low", "medium", "high", "xhigh"]) == "xhigh"
+    assert clamp_effort("off", ["low", "medium", "high"]) == "low"
+    assert clamp_effort("default", ["low", "medium", "high"]) is None
+
+
+def test_vision_ocr_clean_and_restore(tmp_path: Path):
+    page_bytes = make_synthetic_manga_page()
+    orig_path = tmp_path / "orig.png"
+    clean_path = tmp_path / "clean.png"
+    orig_path.write_bytes(page_bytes)
+
+    img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+    assert img_bgr is not None
+
+    ocr = RapidOCREngine()
+    detector = ComicTextDetectorONNX(force_cpu=True)
+    detected = detector.detect(img_bgr, ocr_engine=ocr)
+    assert len(detected) >= 2
+
+    ordered = sort_reading_order(detected, img_bgr.shape[1], img_bgr.shape[0], direction="rtl")
+    # Top-right bubble should come before bottom-left bubble in RTL manga order
+    assert ordered[0].box.x > ordered[-1].box.x
+
+    first_box = ordered[0].box
+    crop = img_bgr[
+        int(first_box.y) : int(first_box.y + first_box.h),
+        int(first_box.x) : int(first_box.x + first_box.w),
+    ]
+    ocr_res = ocr.recognize(crop)
+    assert "HELLO" in ocr_res.text.upper()
+
+    inpainter = HybridInpainter(force_cpu=True)
+    cleaned = inpainter.inpaint_region(img_bgr, first_box, mask=ordered[0].mask, mode="auto")
+    cv2.imwrite(str(clean_path), cleaned)
+
+    # Dark text ink inside the white bubble should be cleanly removed (mean brightness rises)
+    orig_roi = img_bgr[
+        int(first_box.y) : int(first_box.y + first_box.h),
+        int(first_box.x) : int(first_box.x + first_box.w),
+    ]
+    clean_roi = cleaned[
+        int(first_box.y) : int(first_box.y + first_box.h),
+        int(first_box.x) : int(first_box.x + first_box.w),
+    ]
+    assert float(clean_roi.mean()) > float(orig_roi.mean()) + 5.0
+
+    # Restoring the region must put original pixels right back
+    restore_region_from_original(orig_path, clean_path, first_box)
+    restored = cv2.imread(str(clean_path), cv2.IMREAD_COLOR)
+    restored_roi = restored[
+        int(first_box.y) : int(first_box.y + first_box.h),
+        int(first_box.x) : int(first_box.x + first_box.w),
+    ]
+    assert np.array_equal(restored_roi, orig_roi)
+
+
+def test_all_five_exporters(tmp_path: Path):
+    p1 = make_synthetic_manga_page(600, 900)
+    p2 = make_synthetic_manga_page(600, 900)
+    pages = [("001.png", p1), ("002.png", p2)]
+
+    # 1a. Images folder
+    r_folder = export_images_folder(
+        pages, tmp_path, ExportConfig(format="images_folder", imageFormat="webp"), "Chapter 1"
+    )
+    assert r_folder["pageCount"] == 2
+    assert all(Path(f).exists() for f in r_folder["files"])
+
+    # 1b. Images ZIP
+    r_zip = export_images_zip(
+        pages, tmp_path, ExportConfig(format="images_zip", imageFormat="jpg"), "Chapter 1"
+    )
+    with zipfile.ZipFile(r_zip["outputPath"]) as zf:
+        assert sorted(zf.namelist()) == ["001.jpg", "002.jpg"]
+
+    # 2. CBZ + ComicInfo.xml
+    r_cbz = export_cbz(
+        pages,
+        tmp_path,
+        ExportConfig(format="cbz", imageFormat="png", includeComicInfo=True, readingDirection="rtl"),
+        "Chapter 1",
+    )
+    with zipfile.ZipFile(r_cbz["outputPath"]) as zf:
+        assert "ComicInfo.xml" in zf.namelist()
+        xml_txt = zf.read("ComicInfo.xml").decode("utf-8")
+        assert "<LanguageISO>my</LanguageISO>" in xml_txt
+        assert "YesAndRightToLeft" in xml_txt
+
+    # 3. PDF
+    r_pdf = export_pdf(pages, tmp_path, ExportConfig(format="pdf", imageFormat="png"), "Chapter 1")
+    pdf_bytes = Path(r_pdf["outputPath"]).read_bytes()
+    assert pdf_bytes.startswith(b"%PDF")
+
+    # 4. EPUB 3 Fixed-Layout
+    r_epub = export_epub(
+        pages, tmp_path, ExportConfig(format="epub", imageFormat="png", readingDirection="rtl"), "Chapter 1"
+    )
+    with zipfile.ZipFile(r_epub["outputPath"]) as zf:
+        infos = zf.infolist()
+        assert infos[0].filename == "mimetype"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        opf = zf.read("OEBPS/content.opf").decode("utf-8")
+        assert "pre-paginated" in opf
+        assert 'page-progression-direction="rtl"' in opf
+
+    # 5a. Long Vertical Strip (single)
+    r_strip = export_vertical_strip(
+        pages,
+        tmp_path,
+        ExportConfig(format="vertical_strip", imageFormat="png", stripGapPx=20),
+        "Chapter 1",
+    )
+    with Image.open(r_strip["outputPath"]) as stitched:
+        assert stitched.size == (600, 1820)
+
+    # 5b. Long Vertical Strip (auto-sliced)
+    r_sliced = export_vertical_strip(
+        pages,
+        tmp_path,
+        ExportConfig(
+            format="vertical_strip",
+            imageFormat="png",
+            outputFilename="chapter_slices",
+            stripAutoSliceHeight=1000,
+        ),
+        "Chapter 1",
+    )
+    assert r_sliced["sliceCount"] == 2
+    assert len(r_sliced["files"]) == 2
+
+
+def test_project_store_zip_import_and_api(tmp_path: Path):
+    store = ProjectStore(tmp_path / "projects")
+    proj = store.create_project("Test Chapter", reading_direction="rtl")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("page_10.png", make_synthetic_manga_page(400, 600))
+        zf.writestr("page_2.png", make_synthetic_manga_page(400, 600))
+    updated = store.add_image_bytes(proj.id, [("chapter.cbz", buf.getvalue())])
+    assert [p.filename for p in updated.pages] == ["page_2.png", "page_10.png"]
+
+    client = TestClient(app)
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert "runtime" in body
+    assert "localClis" in body
+    assert "cli_codex" in body["localClis"]
+    assert "cli_claude" in body["localClis"]
+    assert "cli_agy" in body["localClis"]
+
+    # Reorder & delete page checks
+    reordered = store.reorder_pages(proj.id, [updated.pages[1].id, updated.pages[0].id])
+    assert [p.filename for p in reordered.pages] == ["page_10.png", "page_2.png"]
+    after_del = store.delete_page(proj.id, reordered.pages[0].id)
+    assert len(after_del.pages) == 1
+    assert after_del.pages[0].filename == "page_2.png"
+
+    # Thumbnail & preview downscaling verification
+    thumb_path = store.get_or_create_thumbnail(proj.id, after_del.pages[0].id, max_width=240)
+    assert thumb_path.exists()
+    with Image.open(thumb_path) as th:
+        assert th.width == 240
+    prev_path = store.get_or_create_preview(proj.id, after_del.pages[0].originalFile, max_dim=300)
+    with Image.open(prev_path) as pv:
+        assert max(pv.width, pv.height) == 300
+
+    # Provider catalog includes model presets & reasoning levels for cloud + local CLIs
+    prov_res = client.get("/api/providers")
+    assert prov_res.status_code == 200
+    prov_ids = {p["id"] for p in prov_res.json()["providers"]}
+    assert {"gemini", "openai", "claude", "openrouter", "custom", "cli_codex", "cli_claude", "cli_agy"} <= prov_ids
+    for p in prov_res.json()["providers"]:
+        assert p["supportsReasoning"] is True
+        assert len(p["reasoningLevels"]) >= 4
+
+
+def test_live_sidecar_handshake_and_token_auth():
+    import os
+    import socket
+    import subprocess
+    import time
+    import urllib.error
+    import urllib.request
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    token = "session-secret-token"
+    env = os.environ.copy()
+    env["MANGABURMA_TOKEN"] = token
+    ml_dir = str(Path(__file__).resolve().parent.parent)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "error",
+        ],
+        cwd=ml_dir,
+        env=env,
+    )
+    try:
+        url = f"http://127.0.0.1:{port}/api/health"
+        # Wait until bound
+        deadline = time.time() + 12.0
+        unauth_status = None
+        while time.time() < deadline:
+            try:
+                urllib.request.urlopen(url, timeout=2)
+                break
+            except urllib.error.HTTPError as err:
+                unauth_status = err.code
+                break
+            except Exception:
+                time.sleep(0.2)
+
+        assert unauth_status == 401
+
+        req = urllib.request.Request(url, headers={"X-Local-Token": token})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["ok"] is True
+            assert "DmlExecutionProvider" in payload["runtime"]["availableProviders"] or "CPUExecutionProvider" in payload["runtime"]["availableProviders"]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def test_retry_after_parsing_and_backoff():
+    import asyncio
+    import httpx
+
+    # 1. HTTP Retry-After header
+    r_hdr = httpx.Response(429, headers={"Retry-After": "12"}, text="rate limited")
+    assert parse_retry_after_seconds(r_hdr) == 12.0
+
+    # 2. Gemini JSON retryDelay string
+    r_json = httpx.Response(
+        429,
+        text='{"error":{"code":429,"details":[{"@type":"RetryInfo","retryDelay":"14s"}]}}',
+    )
+    assert parse_retry_after_seconds(r_json) == 14.0
+
+    # 3. Prose retry hint in seconds and ms
+    r_prose = httpx.Response(429, text="Quota exceeded. Please retry in 8.5s.")
+    assert parse_retry_after_seconds(r_prose) == 8.5
+
+    r_ms = httpx.Response(429, text="Please retry after 2500 ms.")
+    assert parse_retry_after_seconds(r_ms) == 2.5
+
+    # 4. run_with_retries retries 429 and calls on_retry, then succeeds
+    notices: list[str] = []
+    calls = {"n": 0}
+
+    async def _run_success():
+        async def _op(attempt: int) -> str:
+            calls["n"] += 1
+            if attempt < 3:
+                raise RetryableAPIError(429, "Too many requests", retry_after_sec=0.01)
+            return "ok"
+
+        return await run_with_retries(
+            _op,
+            max_retries=4,
+            base_delay=0.01,
+            max_delay=0.05,
+            provider_label="Gemini",
+            on_retry=notices.append,
+        )
+
+    assert asyncio.run(_run_success()) == "ok"
+    assert calls["n"] == 3
+    assert len(notices) == 2
+    assert "429" in notices[0]
+
+    # 5. Respects cancel_event immediately during retry backoff
+    async def _run_cancelled():
+        cancel = asyncio.Event()
+
+        async def _op(_attempt: int) -> str:
+            cancel.set()
+            raise RetryableAPIError(503, "Service unavailable", retry_after_sec=30.0)
+
+        await run_with_retries(
+            _op,
+            max_retries=3,
+            base_delay=10.0,
+            provider_label="Gemini",
+            cancel_event=cancel,
+        )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_run_cancelled())
+
+
+def test_detection_scopes_and_page_exclusion(tmp_path: Path):
+    # Verify all three detectionScope modes execute cleanly on a synthetic page
+    page_bytes = make_synthetic_manga_page()
+    orig_path = tmp_path / "scope_page.png"
+    orig_path.write_bytes(page_bytes)
+    img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+    assert img_bgr is not None
+
+    ocr = RapidOCREngine()
+    detector = ComicTextDetectorONNX(force_cpu=True)
+
+    res_bubbles = detector.detect(img_bgr, ocr_engine=ocr, scope="bubbles_only")
+    res_margins = detector.detect(img_bgr, ocr_engine=ocr, scope="bubbles_and_margins")
+    res_all = detector.detect(img_bgr, ocr_engine=ocr, scope="all_including_sfx")
+
+    assert len(res_bubbles) >= 2
+    assert len(res_margins) >= 2
+    assert len(res_all) >= 2
+
+    # Verify TranslatorConfig defaults for retry & scope fields
+    cfg = TranslatorConfig()
+    assert cfg.detectionScope == "bubbles_and_margins"
+    assert cfg.maxRetries == 4
+    assert cfg.requestDelaySec == 0.0
+
+    # Verify PageRecord.excluded backward compatibility and round-trip persistence
+    legacy_page = PageRecord.model_validate(
+        {
+            "id": "p1",
+            "index": 0,
+            "filename": "01.jpg",
+            "width": 800,
+            "height": 1100,
+            "originalFile": "originals/01.jpg",
+        }
+    )
+    assert legacy_page.excluded is False
+
+    store = ProjectStore(tmp_path / "projects_excl")
+    proj = store.create_project("Cover Skip Chapter")
+    proj = store.add_image_bytes(
+        proj.id,
+        [("01.png", page_bytes), ("02.png", page_bytes)],
+    )
+    assert proj.pages[0].excluded is False
+    proj.pages[0].excluded = True
+    store.save_project(proj)
+
+    reloaded = store.load_project(proj.id)
+    assert reloaded.pages[0].excluded is True
+    assert reloaded.pages[1].excluded is False
+
+
+def test_overlap_deduplication_and_script_leak_detector():
+    # 1. Duplicate/contained bubble + floating boxes must merge into one
+    m1 = np.full((213, 484), 255, dtype=np.uint8)
+    m2 = np.full((265, 282), 255, dtype=np.uint8)
+    dup_regions = [
+        DetectedRegion(box=BoundingBox(x=294, y=330, w=484, h=213), mask=m1, confidence=0.88, region_type="bubble"),
+        DetectedRegion(box=BoundingBox(x=313, y=342, w=282, h=265), mask=m2, confidence=0.81, region_type="floating"),
+    ]
+    merged = deduplicate_detections(dup_regions, 4456, 6400)
+    assert len(merged) == 1
+    assert merged[0].region_type == "bubble"
+
+    # 2. Separate adjacent figure-8 bubbles with minor overlap must be trimmed so they never collide
+    b1 = DetectedRegion(
+        box=BoundingBox(x=512, y=489, w=566, h=497),
+        mask=np.full((497, 566), 255, dtype=np.uint8),
+        confidence=0.9,
+        region_type="bubble",
+    )
+    b2 = DetectedRegion(
+        box=BoundingBox(x=841, y=328, w=626, h=525),
+        mask=np.full((525, 626), 255, dtype=np.uint8),
+        confidence=0.9,
+        region_type="bubble",
+    )
+    trimmed = resolve_adjacent_overlaps([b1, b2], 4456, 6400)
+    assert len(trimmed) == 2
+    ox = min(trimmed[0].box.x + trimmed[0].box.w, trimmed[1].box.x + trimmed[1].box.w) - max(
+        trimmed[0].box.x, trimmed[1].box.x
+    )
+    assert ox <= 0.0
+
+    # 3. Foreign-script leak & lazy Translator Note truncation detection
+    assert find_foreign_script_leaks("ဒီလူဟာ သူ့ရဲ့အသွင်အပြင်ကို ပြောင်းထားပေမဲ့") == []
+    assert find_foreign_script_leaks("FBI အေးဂျင့် အန်ဒရီ ကာမယ်") == []
+    assert len(find_foreign_script_leaks("သူ በእርግጠົა ဖြစ်နိုင်ပါ့မလား!?")) >= 1
+    assert "吊" in find_foreign_script_leaks("အလောင်း 吊 လုပ်ထားတယ်")
+    assert "ძ" in find_foreign_script_leaks("အძမ်းဖြဲပြီး")
+    assert len(find_foreign_script_leaks("မစ်ဆึฮิโกะ")) >= 1
+
+    items = [
+        TranslationItem(
+            id="r1",
+            english='TN: MOE MOE CAN BE LITERALLY TRANSLATED AS "LOVELY" AS IT IS A TERM USED FOR HAVING IMAGINARY CRUSH ON CHARACTERS OR GAMES.',
+            region_type="floating",
+        ),
+        TranslationItem(id="r2", english="COULD THAT REALLY BE HIM!?", region_type="bubble"),
+    ]
+    translated = [
+        TranslatedItem(id="r1", burmese="မှတ်ချက် - မိုးမိုးဆိုသည်မှာ..."),
+        TranslatedItem(id="r2", burmese="သူ በእርግጠົა ဖြစ်နိုင်ပါ့မလား!?"),
+    ]
+    issues = find_translation_quality_issues(items, translated)
+    assert {rid for rid, _ in issues} == {"r1", "r2"}
+
+
+def test_multicolumn_double_bubble_splitter():
+    # Synthetic two-column speech bubble on a white balloon with no black divider line
+    page = np.full((1200, 900, 3), 255, dtype=np.uint8)
+    # Right column (read #1 in RTL): x=540..760
+    right_texts = ["THAT THE VICTIMS", "IN THIS CASE ALL", "HAD NAMES THAT", "RESEMBLED THEM."]
+    # Left column (read #2 in RTL): x=350..505
+    left_texts = ["THERE IS", "NO WAY", "THEY WOULD", "DO THAT..."]
+    for idx, txt in enumerate(right_texts):
+        cv2.putText(page, txt, (545, 220 + idx * 42), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    for idx, txt in enumerate(left_texts):
+        cv2.putText(page, txt, (355, 260 + idx * 42), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+
+    gray = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY)
+    combined_lines = [
+        (540, 200, 760, 225, 0.96, "THAT THE VICTIMS"),
+        (542, 242, 755, 267, 0.96, "IN THIS CASE ALL"),
+        (540, 284, 750, 309, 0.96, "HAD NAMES THAT"),
+        (542, 326, 752, 351, 0.96, "RESEMBLED THEM."),
+        (350, 240, 505, 265, 0.96, "THERE IS"),
+        (352, 282, 500, 307, 0.96, "NO WAY"),
+        (350, 324, 515, 349, 0.96, "THEY WOULD"),
+        (352, 366, 510, 391, 0.96, "DO THAT..."),
+    ]
+    split = _split_multicolumn_group(combined_lines, gray)
+    assert len(split) == 2
+    col_sizes = sorted(len(c) for c in split)
+    assert col_sizes == [4, 4]
+
+    # Single-column normal bubble must NOT be split
+    single_col = combined_lines[:4]
+    assert len(_split_multicolumn_group(single_col, gray)) == 1
+
+
+def test_manual_cleanup_brush_rect_and_restore():
+    # White page with a dark English word in the middle
+    orig = np.full((300, 300, 3), 255, dtype=np.uint8)
+    cv2.putText(orig, "HELLO", (60, 160), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (10, 10, 10), 4, cv2.LINE_AA)
+    assert float(orig[120:170, 60:220].mean()) < 240.0
+
+    # 1. Tiny brush dab (radius=6px) in pure white mode covers dark ink
+    brushed = apply_manual_cleanup(
+        orig_bgr=orig,
+        cleaned_bgr=orig,
+        shape="brush",
+        mode="white",
+        points=[(75.0, 145.0), (140.0, 145.0), (210.0, 145.0)],
+        radius=26.0,
+    )
+    assert float(brushed[125:165, 65:215].mean()) > 250.0
+
+    # 2. Restore brush brings exact original dark letters right back
+    restored = apply_manual_cleanup(
+        orig_bgr=orig,
+        cleaned_bgr=brushed,
+        shape="brush",
+        mode="restore",
+        points=[(75.0, 145.0), (210.0, 145.0)],
+        radius=30.0,
+    )
+    assert float(restored[125:165, 65:215].mean()) < 240.0
+
+    # 3. Rect wipe in sample mode fills off-white/gray background cleanly without seams
+    gray_panel = np.full((240, 240, 3), 185, dtype=np.uint8)
+    cv2.rectangle(gray_panel, (90, 90), (140, 140), (15, 15, 15), -1)
+    sampled = apply_manual_cleanup(
+        orig_bgr=gray_panel,
+        cleaned_bgr=gray_panel,
+        shape="rect",
+        mode="sample",
+        box=BoundingBox(x=88, y=88, w=54, h=54),
+    )
+    assert abs(float(sampled[100:130, 100:130].mean()) - 185.0) < 3.0
+
+    # 4. Rect wipe in inpaint mode cleans dark ink smoothly
+    inpainted = apply_manual_cleanup(
+        orig_bgr=gray_panel,
+        cleaned_bgr=gray_panel,
+        shape="rect",
+        mode="inpaint",
+        box=BoundingBox(x=88, y=88, w=54, h=54),
+    )
+    assert abs(float(inpainted[100:130, 100:130].mean()) - 185.0) < 5.0
+
+
+def test_reclean_moved_box_restores_face_and_undo_redo(tmp_path: Path, monkeypatch):
+    from core import projects as projects_mod
+    from core.schemas import TextRegion
+    from pipeline import orchestrator as orch_mod
+
+    temp_store = ProjectStore(tmp_path / "projects_reclean")
+    monkeypatch.setattr(projects_mod, "project_store", temp_store)
+    monkeypatch.setattr(orch_mod, "project_store", temp_store)
+
+    # Create a white page with a dark "character face" circle on the left (x=80..120)
+    # and English text on the right (x=150..270)
+    img = np.full((300, 340, 3), 255, dtype=np.uint8)
+    cv2.circle(img, (100, 150), 22, (20, 20, 20), -1)  # face artwork
+    cv2.putText(img, "HI!", (165, 165), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (15, 15, 15), 4, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    proj = temp_store.create_project("Face Restore Test")
+    proj = temp_store.add_image_bytes(proj.id, [("01.png", buf.tobytes())])
+    page = proj.pages[0]
+
+    # Simulate an overly wide auto-cleaned region that accidentally erased the face (x=70..270)
+    wide_box = BoundingBox(x=70, y=110, w=200, h=80)
+    reg = TextRegion(
+        id="r1",
+        order=1,
+        box=wide_box,
+        cleanedBox=wide_box.model_copy(),
+        englishText="HI!",
+        burmeseText="ဟေး!",
+    )
+    page.regions = [reg]
+    temp_store.save_project(proj)
+
+    orch = orch_mod.PipelineOrchestrator()
+    # Initial wide clean (accidentally wipes the face at x=100, y=150)
+    page, u1, r1 = orch.clean_manual_region(proj.id, page.id, wide_box, mode="fill", region_id="r1", restore_previous=False)
+    cleaned_path = temp_store.resolve_asset_path(proj.id, page.cleanedFile)
+    after_wide = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+    assert float(after_wide[140:160, 90:110].mean()) > 240.0  # face was accidentally erased
+    assert u1 == 1 and r1 == 0
+
+    # User shifts/shrinks box to x=155..270 (off the face!) and clicks Re-Clean Box
+    adjusted_box = BoundingBox(x=155, y=110, w=115, h=80)
+    page, u2, r2 = orch.clean_manual_region(proj.id, page.id, adjusted_box, mode="fill", region_id="r1", restore_previous=True)
+    after_adjust = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+    assert float(after_adjust[140:160, 90:110].mean()) < 40.0  # face is 100% restored!
+    assert float(after_adjust[130:170, 165:245].mean()) > 245.0  # text stays cleanly erased!
+    assert u2 == 2 and r2 == 0
+
+    # Undo brings back the previous state; Redo re-applies the restored face!
+    page, u3, r3 = orch.undo_manual_cleanup(proj.id, page.id)
+    after_undo = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+    assert float(after_undo[140:160, 90:110].mean()) > 240.0
+    assert u3 == 1 and r3 == 1
+
+    page, u4, r4 = orch.redo_manual_cleanup(proj.id, page.id)
+    after_redo = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+    assert float(after_redo[140:160, 90:110].mean()) < 40.0
+    assert u4 == 2 and r4 == 0
+
+    # Restore Art Only restores original text pixels WITHOUT deleting the region or Burmese text
+    page, u5, r5 = orch.restore_region_art_only(proj.id, page.id, "r1")
+    assert page.regions[0].deleted is False
+    assert page.regions[0].burmeseText == "ဟေး!"
+    after_art_restore = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+    assert float(after_art_restore[130:170, 165:245].mean()) < 245.0
+    assert u5 == 3 and r5 == 0
+
+
+def test_series_glossary_store_merge_and_keep_names_prompt(tmp_path: Path):
+    from core.glossaries import SeriesGlossaryStore, merge_glossaries
+    from core.schemas import GlossaryEntry
+    from llm.base import build_manga_system_prompt
+
+    gs = SeriesGlossaryStore(tmp_path / "series_glossaries.json")
+    conan = gs.create_series(
+        "Detective Conan",
+        entries=[
+            GlossaryEntry(source="Inspector", target="စစ်ဆေးရေးမှူး", note=""),
+            GlossaryEntry(source="Akai", target="အာကိုင်", note=""),
+        ],
+        keep_names_in_english=True,
+    )
+    assert len(gs.list_series()) == 1
+    assert gs.get_series(conan.id).keepNamesInEnglish is True
+
+    # Chapter override replaces matching series term case-insensitively while preserving others
+    merged = merge_glossaries(
+        conan.entries,
+        [
+            GlossaryEntry(source="akai", target="Akai-san", note=""),
+            GlossaryEntry(source="Rum", target="Rum", note=""),
+        ],
+    )
+    by_src = {e.source.lower(): e.target for e in merged}
+    assert by_src == {"inspector": "စစ်ဆေးရေးမှူး", "akai": "Akai-san", "rum": "Rum"}
+
+    prompt_keep = build_manga_system_prompt(glossary=merged, keep_names_in_english=True)
+    assert "KEEP PROPER NAMES IN ENGLISH" in prompt_keep
+    assert "Do NOT transliterate character or place names" in prompt_keep
+
+    prompt_normal = build_manga_system_prompt(glossary=merged, keep_names_in_english=False)
+    assert "KEEP PROPER NAMES IN ENGLISH" not in prompt_normal
+
+    assert gs.delete_series(conan.id) is True
+    assert gs.list_series() == []

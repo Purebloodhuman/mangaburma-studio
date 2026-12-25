@@ -1,0 +1,360 @@
+import { wrapBurmeseTextBalanced, wrapBurmeseTextOval } from "@/lib/myanmar/segmenter";
+import type { BoundingBox, TextRegion, TextStyle } from "@/types";
+
+export interface FittedTextLayout {
+  fontSize: number;
+  lines: string[];
+  lineHeightPx: number;
+  totalHeight: number;
+}
+
+export function buildCanvasFont(style: TextStyle, fontSize: number): string {
+  const weight = style.bold ? "700" : "400";
+  const slant = style.italic ? "italic" : "normal";
+  const family = `"${style.fontFamily}", "Noto Sans Myanmar", "Padauk", sans-serif`;
+  return `${slant} ${weight} ${fontSize}px ${family}`;
+}
+
+const layoutCache = new Map<string, FittedTextLayout>();
+const MAX_LAYOUT_CACHE = 400;
+
+/**
+ * Binary-search optimal font size for Burmese text inside a speech bubble box
+ * while respecting syllable boundaries and generous Myanmar ascender/descender headroom.
+ * Results are memoized in an LRU cache so editing 1 bubble doesn't re-search all other bubbles.
+ */
+export function layoutRegionText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  box: BoundingBox,
+  style: TextStyle,
+  regionType: TextRegion["regionType"] = "bubble",
+  pageWidth?: number,
+  pageBaseFontSize?: number
+): FittedTextLayout {
+  const basePad = Math.max(2, style.padding ?? 6);
+  // OCR/detector boxes already sit inside the bubble borders, so keep auto-fit inset
+  // modest (capped in px) so large bubbles don't lose 15-20% of usable width.
+  const padX = style.autoFit
+    ? regionType === "bubble"
+      ? Math.max(basePad, Math.min(20, Math.round(box.w * 0.04)))
+      : Math.max(basePad, Math.min(12, Math.round(Math.min(box.w, box.h) * 0.025)))
+    : basePad;
+  const padY = style.autoFit
+    ? regionType === "bubble"
+      ? Math.max(basePad, Math.min(18, Math.round(box.h * 0.035)))
+      : Math.max(basePad, Math.min(12, Math.round(Math.min(box.w, box.h) * 0.025)))
+    : basePad;
+
+  const innerW = Math.max(24, Math.round(box.w - padX * 2));
+  const innerH = Math.max(20, Math.round(box.h - padY * 2));
+  const lineRatio = Math.max(1.2, Math.min(2.0, style.lineHeight || 1.42));
+
+  // Keep auto-fit font sizes visually proportional to page width AND gently harmonized
+  // with neighboring bubbles without starving spacious or dramatic speech bubbles.
+  const refPageW = pageWidth && pageWidth > 0 ? pageWidth : 1600;
+  let maxByType =
+    regionType === "bubble"
+      ? Math.round(Math.max(34, Math.min(168, refPageW * 0.038)))
+      : regionType === "narration"
+      ? Math.round(Math.max(30, Math.min(144, refPageW * 0.032)))
+      : Math.round(Math.max(30, Math.min(144, refPageW * 0.032)));
+
+  if (pageBaseFontSize && pageBaseFontSize > 0) {
+    const isShout = text.includes("!") && text.length <= 32;
+    const isVerySpacious = box.w * box.h > refPageW * refPageW * 0.035;
+    const factor = isShout
+      ? 1.55
+      : isVerySpacious
+      ? 1.45
+      : regionType === "bubble"
+      ? 1.28
+      : 1.32;
+    const uniformCap = Math.round(pageBaseFontSize * factor);
+    maxByType = Math.max(18, Math.min(maxByType, uniformCap));
+  }
+
+  const useOvalWrap =
+    regionType === "bubble" && style.align === "center" && Math.abs(style.rotation || 0) <= 45;
+
+  const cacheKey = `${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|${lineRatio.toFixed(2)}`;
+  const cached = layoutCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const measureAt = (size: number): FittedTextLayout => {
+    ctx.font = buildCanvasFont(style, size);
+    const wrapFn = useOvalWrap ? wrapBurmeseTextOval : wrapBurmeseTextBalanced;
+    const lines = wrapFn(text, innerW, (s) => ctx.measureText(s).width);
+    const effectiveLineRatio =
+      style.autoFit && lines.length >= 3 ? Math.min(lineRatio, 1.38) : lineRatio;
+    const lineHeightPx = size * effectiveLineRatio;
+    const totalHeight = lines.length * lineHeightPx;
+    return { fontSize: size, lines, lineHeightPx, totalHeight };
+  };
+
+  let best: FittedTextLayout;
+  if (!style.autoFit) {
+    best = measureAt(Math.max(10, Math.min(240, style.fontSize || 18)));
+  } else {
+    const isFloating = regionType === "floating";
+    const boxRatio = isFloating && text.length <= 16 ? 0.44 : 0.54;
+    let lo = 11;
+    let hi = Math.max(14, Math.min(maxByType, Math.round(Math.min(innerW, innerH) * boxRatio)));
+    best = measureAt(lo);
+
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const layout = measureAt(mid);
+      const maxLineW = layout.lines.reduce(
+        (acc, ln) => Math.max(acc, ctx.measureText(ln).width),
+        0
+      );
+      if (layout.totalHeight <= innerH * 0.96 && maxLineW <= innerW * 1.0) {
+        best = layout;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+  }
+
+  if (layoutCache.size >= MAX_LAYOUT_CACHE) {
+    const firstKey = layoutCache.keys().next().value;
+    if (firstKey !== undefined) layoutCache.delete(firstKey);
+  }
+  layoutCache.set(cacheKey, best);
+  return best;
+}
+
+/**
+ * Compute a shared base dialogue font size for regular speech bubbles on a page so
+ * neighboring bubbles harmonize without crowded tiny boxes dragging big bubbles down.
+ */
+export function computePageDialogueFontSize(
+  ctx: CanvasRenderingContext2D,
+  regions: TextRegion[],
+  pageWidth?: number
+): number | undefined {
+  const candidates = regions.filter(
+    (r) =>
+      !r.deleted &&
+      r.style.autoFit &&
+      (r.regionType === "bubble" || r.regionType === "floating") &&
+      Math.abs(r.style.rotation || 0) <= 45 &&
+      (r.burmeseText || "").trim().length >= 8
+  );
+  if (candidates.length < 2) return undefined;
+
+  const sizes: number[] = [];
+  for (const reg of candidates) {
+    const layout = layoutRegionText(
+      ctx,
+      reg.burmeseText.trim(),
+      reg.box,
+      reg.style,
+      reg.regionType,
+      pageWidth
+    );
+    sizes.push(layout.fontSize);
+  }
+  sizes.sort((a, b) => a - b);
+  // Use 65th percentile so a few tight/crowded boxes never drag down spacious dialogue boxes
+  const p65 = sizes[Math.min(sizes.length - 1, Math.floor(sizes.length * 0.65))];
+  const refW = pageWidth && pageWidth > 0 ? pageWidth : 1600;
+  const minBase = Math.round(Math.max(18, refW * 0.0175));
+  const maxBase = Math.round(Math.max(30, Math.min(136, refW * 0.03)));
+  return Math.max(minBase, Math.min(maxBase, p65));
+}
+
+/**
+ * Draw a single TextRegion onto a 2D canvas context.
+ * Shared 1:1 between interactive live preview and full-resolution export!
+ */
+export function drawTextRegion(
+  ctx: CanvasRenderingContext2D,
+  region: TextRegion,
+  pageWidth?: number,
+  pageBaseFontSize?: number
+): void {
+  if (region.deleted) return;
+  const text = (region.burmeseText || "").trim();
+  const { box, style } = region;
+
+  ctx.save();
+
+  // Support optional rotation (e.g., 90° / -90° for vertical margin blurbs).
+  // When rotated ~90°, swap layout width/height around box center so Burmese
+  // flows naturally along the long vertical axis instead of squishing horizontally!
+  const rotDeg = style.rotation || 0;
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  const normMod = Math.abs(((rotDeg % 180) + 180) % 180);
+  const isQuarterTurn = normMod > 45 && normMod < 135;
+
+  const drawBox: BoundingBox = isQuarterTurn
+    ? { x: cx - box.h / 2, y: cy - box.w / 2, w: box.h, h: box.w }
+    : box;
+
+  if (Math.abs(rotDeg) > 0.1) {
+    ctx.translate(cx, cy);
+    ctx.rotate((rotDeg * Math.PI) / 180);
+    ctx.translate(-cx, -cy);
+  }
+
+  // Optional background override (e.g., manual solid white/black box fill)
+  if (style.bgOverride) {
+    ctx.fillStyle = style.bgOverride;
+    const r = Math.min(12, drawBox.w * 0.12, drawBox.h * 0.12);
+    ctx.beginPath();
+    ctx.roundRect(drawBox.x, drawBox.y, drawBox.w, drawBox.h, r);
+    ctx.fill();
+  }
+
+  if (!text) {
+    ctx.restore();
+    return;
+  }
+
+  const layout = layoutRegionText(
+    ctx,
+    text,
+    drawBox,
+    style,
+    region.regionType,
+    pageWidth,
+    pageBaseFontSize
+  );
+  ctx.font = buildCanvasFont(style, layout.fontSize);
+  ctx.textBaseline = "middle";
+  ctx.textAlign = style.align;
+
+  // Clip gently inside box + tiny margin so extreme manual font sizes never bleed across panels
+  const clipMargin = Math.max(4, Math.round(layout.fontSize * 0.16));
+  ctx.beginPath();
+  ctx.rect(
+    drawBox.x - clipMargin,
+    drawBox.y - clipMargin,
+    drawBox.w + clipMargin * 2,
+    drawBox.h + clipMargin * 2
+  );
+  ctx.clip();
+
+  const pad = Math.max(2, style.padding ?? 8);
+  let anchorX = drawBox.x + drawBox.w / 2;
+  if (style.align === "left") anchorX = drawBox.x + pad;
+  if (style.align === "right") anchorX = drawBox.x + drawBox.w - pad;
+
+  // Calibrate vertical offset using actualBoundingBox metrics for Myanmar stacked glyphs
+  const sampleMetrics = ctx.measureText(layout.lines[0] || "က္ခ");
+  const ascent = sampleMetrics.actualBoundingBoxAscent || layout.fontSize * 0.72;
+  const descent = sampleMetrics.actualBoundingBoxDescent || layout.fontSize * 0.28;
+  const visualOffset = (ascent - descent) * 0.12;
+
+  const startY =
+    drawBox.y + (drawBox.h - layout.totalHeight) / 2 + layout.lineHeightPx / 2 + visualOffset;
+
+  const resScale = pageWidth && pageWidth > 0 ? Math.max(1, pageWidth / 1200) : Math.max(1, layout.fontSize / 24);
+
+  for (let i = 0; i < layout.lines.length; i++) {
+    const line = layout.lines[i];
+    if (!line) continue;
+    const y = startY + i * layout.lineHeightPx;
+
+    if (style.strokeWidth > 0) {
+      ctx.lineJoin = "round";
+      ctx.miterLimit = 2;
+      ctx.lineWidth = Math.min(layout.fontSize * 0.34, style.strokeWidth * 2 * resScale);
+      ctx.strokeStyle = style.strokeColor || "#FFFFFF";
+      ctx.strokeText(line, anchorX, y);
+    }
+
+    ctx.fillStyle = style.color || "#111111";
+    ctx.fillText(line, anchorX, y);
+  }
+
+  ctx.restore();
+}
+
+export async function ensureFontsLoaded(): Promise<void> {
+  if (typeof document !== "undefined" && document.fonts) {
+    await document.fonts.ready;
+    // Warm up Myanmar fonts so first export never misses glyph outlines
+    await Promise.allSettled([
+      document.fonts.load('400 18px "Noto Sans Myanmar"', "မင်္ဂလာပါ"),
+      document.fonts.load('700 18px "Noto Sans Myanmar"', "မင်္ဂလာပါ"),
+      document.fonts.load('400 18px "Padauk"', "မင်္ဂလာပါ"),
+      document.fonts.load('400 18px "Noto Serif Myanmar"', "မင်္ဂလာပါ"),
+    ]);
+  }
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed to load image: ${src}`));
+    img.src = src;
+  });
+}
+
+/**
+ * Render a composited manga page (cleaned base image + Burmese regions)
+ * to a PNG/JPG/WebP Blob for instant download or streaming to the multi-format exporter.
+ * Optionally downscales cleanly to `maxWidth` while rendering crisp vector Burmese text
+ * directly at the target resolution for fast, upload-ready Telegram/Reader exports.
+ */
+export async function renderPageToBlob(
+  baseImageUrl: string,
+  width: number,
+  height: number,
+  regions: TextRegion[],
+  mimeType: "image/png" | "image/jpeg" | "image/webp" = "image/png",
+  quality = 0.94,
+  maxWidth?: number | null
+): Promise<Blob> {
+  await ensureFontsLoaded();
+  const img = await loadImage(baseImageUrl);
+
+  const srcW = img.naturalWidth || width;
+  const srcH = img.naturalHeight || height;
+  const scale = maxWidth && maxWidth > 0 && srcW > maxWidth ? maxWidth / srcW : 1;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(srcW * scale));
+  canvas.height = Math.max(1, Math.round(srcH * scale));
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("2D canvas context unavailable");
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+  ctx.save();
+  if (scale !== 1) {
+    ctx.scale(scale, scale);
+  }
+  const pageBaseFontSize = computePageDialogueFontSize(ctx, regions, srcW);
+  for (const reg of regions) {
+    if (!reg.deleted) {
+      drawTextRegion(ctx, reg, srcW, pageBaseFontSize);
+    }
+  }
+  ctx.restore();
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) reject(new Error("Failed to encode rendered manga page"));
+        else resolve(blob);
+      },
+      mimeType,
+      quality
+    );
+  });
+}

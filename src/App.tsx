@@ -1,0 +1,116 @@
+import React, { useEffect } from "react";
+import { SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { InteractiveCanvas } from "@/components/canvas/InteractiveCanvas";
+import { RightInspector } from "@/components/editor/RightInspector";
+import { ExportModal } from "@/components/export/ExportModal";
+import { PagesSidebar } from "@/components/layout/PagesSidebar";
+import { TopToolbar } from "@/components/layout/TopToolbar";
+import { SettingsModal } from "@/components/settings/SettingsModal";
+import { ProjectHome } from "@/components/upload/ProjectHome";
+import { useStudioStore } from "@/stores/useStudioStore";
+
+export const App: React.FC = () => {
+  const engineReady = useStudioStore((s) => s.engineReady);
+  const engineError = useStudioStore((s) => s.engineError);
+  const theme = useStudioStore((s) => s.theme);
+  const hasProject = useStudioStore((s) => Boolean(s.project));
+  const toast = useStudioStore((s) => s.toast);
+  const bootstrap = useStudioStore((s) => s.bootstrap);
+  const undo = useStudioStore((s) => s.undo);
+  const redo = useStudioStore((s) => s.redo);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // Global Undo / Redo shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [undo, redo]);
+
+  if (!engineReady && !engineError) {
+    return (
+      <div className="h-screen w-screen studio-bg flex flex-col items-center justify-center gap-3">
+        <SpinnerGap size={28} className="text-[var(--color-brand)] animate-spin" aria-hidden="true" />
+        <p className="text-sm font-heading font-semibold">Starting MangaBurma Studio & ONNX Engine...</p>
+        <p className="text-xs studio-muted">Connecting to local Python sidecar on 127.0.0.1</p>
+      </div>
+    );
+  }
+
+  if (engineError && !engineReady) {
+    return (
+      <div className="h-screen w-screen studio-bg flex flex-col items-center justify-center gap-4 px-6 text-center">
+        <WarningCircle size={36} weight="duotone" className="text-red-500" aria-hidden="true" />
+        <div>
+          <h1 className="text-base font-heading font-semibold">
+            Could not connect to local ML Engine
+          </h1>
+          <p className="text-xs studio-muted mt-1 max-w-md">{engineError}</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void bootstrap()}
+          className="px-4 py-2 rounded-lg studio-cta text-xs font-semibold cursor-pointer"
+        >
+          Retry Connection
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex flex-col studio-bg">
+      {!hasProject ? (
+        <ProjectHome />
+      ) : (
+        <>
+          <TopToolbar />
+          <div className="flex-1 flex overflow-hidden">
+            <PagesSidebar />
+            <InteractiveCanvas />
+            <RightInspector />
+          </div>
+        </>
+      )}
+
+      <SettingsModal />
+      <ExportModal />
+
+      {/* Studio Toast */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl border text-xs font-medium shadow-2xl transition-all ${
+            toast.type === "error"
+              ? "bg-red-950/95 border-red-500/50 text-red-100"
+              : toast.type === "success"
+              ? "bg-emerald-950/95 border-emerald-500/50 text-emerald-100"
+              : "bg-zinc-900/95 border-zinc-700 text-zinc-100"
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
