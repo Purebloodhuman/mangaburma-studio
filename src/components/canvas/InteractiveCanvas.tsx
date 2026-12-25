@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowClockwise,
   ArrowCounterClockwise,
+  ArrowsMerge,
   ArrowsOutSimple,
   Broom,
   Cursor,
@@ -12,6 +13,7 @@ import {
   MagnifyingGlassPlus,
   PaintBrush,
   PlusSquare,
+  Scissors,
   Selection,
   SplitHorizontal,
   Trash,
@@ -175,6 +177,23 @@ export const InteractiveCanvas: React.FC = () => {
   const selectedIdx = selectedRegion
     ? visibleRegions.findIndex((r) => r.id === selectedRegion.id)
     : -1;
+  const nearestNeighbor = useMemo(() => {
+    if (!selectedRegion || visibleRegions.length < 2) return null;
+    const scx = selectedRegion.box.x + selectedRegion.box.w / 2;
+    const scy = selectedRegion.box.y + selectedRegion.box.h / 2;
+    let best: { id: string; num: number; dist: number } | null = null;
+    for (let i = 0; i < visibleRegions.length; i++) {
+      const r = visibleRegions[i];
+      if (r.id === selectedRegion.id) continue;
+      const cx = r.box.x + r.box.w / 2;
+      const cy = r.box.y + r.box.h / 2;
+      const d = Math.hypot(cx - scx, cy - scy);
+      if (!best || d < best.dist) {
+        best = { id: r.id, num: i + 1, dist: d };
+      }
+    }
+    return best;
+  }, [selectedRegion, visibleRegions]);
   const boxMovedFromCleaned = useMemo(() => {
     if (!selectedRegion?.cleanedBox) return false;
     const a = selectedRegion.box;
@@ -490,7 +509,7 @@ export const InteractiveCanvas: React.FC = () => {
 
     const onKeyDown = (e: KeyboardEvent) => {
       const st = useStudioStore.getState();
-      if (st.settingsOpen || st.exportOpen) return;
+      if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
 
       // Global Ctrl/Cmd shortcuts (work even inside Burmese textareas!)
       if (e.ctrlKey || e.metaKey) {
@@ -1484,6 +1503,30 @@ export const InteractiveCanvas: React.FC = () => {
                     <ArrowCounterClockwise size={12} className="shrink-0" aria-hidden="true" />
                     <span>Restore Art</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => useStudioStore.getState().splitRegion(page.id, selectedRegion.id)}
+                    title="Split this box into 2 halves along its longer side (Ctrl+Z to undo)"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors text-[11px] whitespace-nowrap"
+                  >
+                    <Scissors size={12} aria-hidden="true" />
+                    <span>Split</span>
+                  </button>
+                  {nearestNeighbor && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        useStudioStore
+                          .getState()
+                          .mergeRegions(page.id, selectedRegion.id, nearestNeighbor.id)
+                      }
+                      title={`Merge Box #${selectedIdx + 1} with nearest neighbor Box #${nearestNeighbor.num} (Ctrl+Z to undo)`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors text-[11px] whitespace-nowrap"
+                    >
+                      <ArrowsMerge size={12} aria-hidden="true" />
+                      <span>Merge #{nearestNeighbor.num}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void deleteRegionWithRestore(page.id, selectedRegion.id)}

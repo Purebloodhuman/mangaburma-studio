@@ -1,6 +1,6 @@
 [project]
 name = "mangaburma-ml-engine"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local ONNX vision, cleaning, LLM translation, and multi-format export engine for MangaBurma Studio"
 requires-python = ">=3.10,<3.13"
 dependencies = [
@@ -23,3 +23,6 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
 ]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

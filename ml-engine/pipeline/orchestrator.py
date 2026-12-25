@@ -32,6 +32,136 @@ from pipeline.inpainter import HybridInpainter, apply_manual_cleanup, restore_re
 from pipeline.ocr import RapidOCREngine
 
 
+def expand_box_to_bubble_interior(
+    cleaned_bgr: np.ndarray,
+    box: BoundingBox,
+    other_boxes: list[BoundingBox],
+) -> BoundingBox:
+    """
+    Gently expand a tight OCR text box to fill the enclosed uniform interior of its
+    speech bubble (white or dark) without crossing the black bubble border or
+    overlapping neighboring text boxes. Prevents tiny Burmese text inside huge bubbles.
+    """
+    img_h, img_w = cleaned_bgr.shape[:2]
+    x1 = max(0, int(round(box.x)))
+    y1 = max(0, int(round(box.y)))
+    x2 = min(img_w, int(round(box.x + box.w)))
+    y2 = min(img_h, int(round(box.y + box.h)))
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw < 16 or bh < 16:
+        return box
+
+    gray = cv2.cvtColor(cleaned_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    interior_med = float(np.median(gray))
+    interior_std = float(np.std(gray))
+    # Only expand inside clean uniform white (>210) or dark/inverted (<75) speech bubbles
+    is_white_bubble = interior_med >= 210.0 and interior_std <= 26.0
+    is_dark_bubble = interior_med <= 75.0 and interior_std <= 26.0
+    if not (is_white_bubble or is_dark_bubble):
+        return box
+
+    # Search window large enough to reach the actual enclosing bubble border, yet bounded for speed
+    max_pad_x = int(min(max(bw * 1.4, 90), img_w * 0.24))
+    max_pad_y = int(min(max(bh * 1.4, 80), img_h * 0.22))
+    wx1 = max(0, x1 - max_pad_x)
+    wy1 = max(0, y1 - max_pad_y)
+    wx2 = min(img_w, x2 + max_pad_x)
+    wy2 = min(img_h, y2 + max_pad_y)
+    win_gray = cv2.cvtColor(cleaned_bgr[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY)
+    wh, ww = win_gray.shape[:2]
+
+    if is_white_bubble:
+        interior_mask = (win_gray >= max(185, int(interior_med - 28))).astype(np.uint8)
+    else:
+        interior_mask = (win_gray <= min(95, int(interior_med + 28))).astype(np.uint8)
+
+    # Mask out neighboring boxes (+8px margin) so expansion never collides with another bubble
+    gap = 8
+    for nb in other_boxes:
+        nx1 = max(0, int(round(nb.x - gap)) - wx1)
+        ny1 = max(0, int(round(nb.y - gap)) - wy1)
+        nx2 = min(ww, int(round(nb.x + nb.w + gap)) - wx1)
+        ny2 = min(wh, int(round(nb.y + nb.h + gap)) - wy1)
+        if nx2 > nx1 and ny2 > ny1:
+            interior_mask[ny1:ny2, nx1:nx2] = 0
+
+    # Ensure seed center inside original box is connected
+    sx = max(0, min(ww - 1, (x1 + x2) // 2 - wx1))
+    sy = max(0, min(wh - 1, (y1 + y2) // 2 - wy1))
+    if interior_mask[sy, sx] == 0:
+        return box
+
+    num_labels, labels = cv2.connectedComponents(interior_mask, connectivity=4)
+    seed_label = int(labels[sy, sx])
+    if seed_label <= 0:
+        return box
+    comp = labels == seed_label
+
+    # Abort if the component leaks to all 4 search-window edges (open page background, not an enclosed bubble!)
+    touches_top = bool(comp[0, :].any())
+    touches_bot = bool(comp[-1, :].any())
+    touches_left = bool(comp[:, 0].any())
+    touches_right = bool(comp[:, -1].any())
+    if touches_top and touches_bot and touches_left and touches_right:
+        return box
+
+    # Measure safe inscribed oval chords across the middle 50% band (avoids clipping curved corners)
+    ys, xs = np.where(comp)
+    if len(xs) < 20:
+        return box
+    cy1, cy2 = int(ys.min()), int(ys.max())
+    cx1, cx2 = int(xs.min()), int(xs.max())
+    ch = cy2 - cy1 + 1
+    cw = cx2 - cx1 + 1
+    if cw <= bw and ch <= bh:
+        return box
+
+    band_y1 = cy1 + int(ch * 0.22)
+    band_y2 = max(band_y1 + 1, cy2 - int(ch * 0.22))
+    band_cols = [np.where(comp[row])[0] for row in range(band_y1, band_y2 + 1)]
+    band_cols = [c for c in band_cols if len(c) > 0]
+    if not band_cols:
+        return box
+
+    safe_lx = int(np.percentile([c[0] for c in band_cols], 75))
+    safe_rx = int(np.percentile([c[-1] for c in band_cols], 25))
+
+    band_x1 = cx1 + int(cw * 0.22)
+    band_x2 = max(band_x1 + 1, cx2 - int(cw * 0.22))
+    band_rows = [np.where(comp[:, col])[0] for col in range(band_x1, band_x2 + 1)]
+    band_rows = [r for r in band_rows if len(r) > 0]
+    if not band_rows:
+        return box
+
+    safe_ty = int(np.percentile([r[0] for r in band_rows], 75))
+    safe_by = int(np.percentile([r[-1] for r in band_rows], 25))
+
+    # Inset slightly from the bubble wall so Burmese glyphs never touch the black outline
+    inset_x = max(4, int(round((safe_rx - safe_lx) * 0.04)))
+    inset_y = max(4, int(round((safe_by - safe_ty) * 0.04)))
+
+    new_x1 = min(x1, wx1 + safe_lx + inset_x)
+    new_x2 = max(x2, wx1 + safe_rx - inset_x)
+    new_y1 = min(y1, wy1 + safe_ty + inset_y)
+    new_y2 = max(y2, wy1 + safe_by - inset_y)
+
+    # Cap maximum growth to 1.6x width / 1.45x height so boxes remain balanced & natural
+    new_x1 = max(x1 - int(bw * 0.3), new_x1)
+    new_x2 = min(x2 + int(bw * 0.3), new_x2)
+    new_y1 = max(y1 - int(bh * 0.22), new_y1)
+    new_y2 = min(y2 + int(bh * 0.22), new_y2)
+
+    final_w = max(bw, new_x2 - new_x1)
+    final_h = max(bh, new_y2 - new_y1)
+    return BoundingBox(
+        x=float(max(0, new_x1)),
+        y=float(max(0, new_y1)),
+        w=float(min(img_w - max(0, new_x1), final_w)),
+        h=float(min(img_h - max(0, new_y1), final_h)),
+    )
+
+
 @dataclass
 class TranslationJob:
     id: str
@@ -197,34 +327,6 @@ class PipelineOrchestrator:
             ] = det.mask[:paste_h, :paste_w]
             cv2.imwrite(str(mask_path), padded_mask)
 
-            # Determine initial style matching bubble brightness and background complexity
-            style = copy.deepcopy(default_style)
-            style.rotation = detected_rotation
-            gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.size else np.array([[255]])
-            bg_med = float(np.median(gray_crop))
-            if gray_crop.shape[0] >= 3 and gray_crop.shape[1] >= 3:
-                border_px = np.concatenate(
-                    [gray_crop[0, :], gray_crop[-1, :], gray_crop[:, 0], gray_crop[:, -1]]
-                )
-                bg_std = float(np.std(border_px))
-            else:
-                bg_std = 0.0
-
-            if bg_med < 95:
-                style.color = "#FAFAFA"
-                style.strokeColor = "#09090B"
-                style.strokeWidth = 2.5
-            elif det.region_type in ("floating", "sfx") and bg_std >= 28.0:
-                # Floating / SFX text sitting over screentones, art, or Japanese katakana:
-                # add a crisp white halo outline so Burmese letters stay sharp & readable!
-                style.color = "#111111"
-                style.strokeColor = "#FFFFFF"
-                style.strokeWidth = 2.8
-            else:
-                style.color = "#111111"
-                style.strokeColor = "#FFFFFF"
-                style.strokeWidth = 0.0
-
             needs_vision = (not ocr_res.text.strip()) or (ocr_res.confidence < 0.72)
 
             # Never erase artwork/logos for empty-OCR boxes (prevents white blocks on covers/logos)
@@ -232,11 +334,55 @@ class PipelineOrchestrator:
                 cleaned_img = self._inpainter.inpaint_region(
                     cleaned_img, det.box, mask=det.mask, mode="auto"
                 )
+
+                # Measure brightness on the CLEANED interior so inverted/dark bubbles with heavy
+                # white English lettering are accurately detected and styled with crisp white Burmese text
+                cleaned_crop = cleaned_img[y1:y2, x1:x2]
+                cleaned_gray = (
+                    cv2.cvtColor(cleaned_crop, cv2.COLOR_BGR2GRAY)
+                    if cleaned_crop.size
+                    else np.array([[255]])
+                )
+                cleaned_med = float(np.median(cleaned_gray))
+                if cleaned_gray.shape[0] >= 3 and cleaned_gray.shape[1] >= 3:
+                    border_px = np.concatenate(
+                        [
+                            cleaned_gray[0, :],
+                            cleaned_gray[-1, :],
+                            cleaned_gray[:, 0],
+                            cleaned_gray[:, -1],
+                        ]
+                    )
+                    cleaned_std = float(np.std(border_px))
+                else:
+                    cleaned_std = 0.0
+
+                style = copy.deepcopy(default_style)
+                style.rotation = detected_rotation
+                if cleaned_med < 105.0:
+                    style.color = "#FAFAFA"
+                    style.strokeColor = "#09090B"
+                    style.strokeWidth = 2.2
+                elif det.region_type in ("floating", "sfx") and cleaned_std >= 28.0:
+                    style.color = "#111111"
+                    style.strokeColor = "#FFFFFF"
+                    style.strokeWidth = 2.8
+                else:
+                    style.color = "#111111"
+                    style.strokeColor = "#FFFFFF"
+                    style.strokeWidth = 0.0
+
+                # Gently expand tight OCR boxes inside uniform enclosed speech bubbles
+                display_box = det.box
+                if det.region_type == "bubble" and abs(detected_rotation) <= 45.0:
+                    other_boxes = [d.box for j, d in enumerate(ordered) if j != idx]
+                    display_box = expand_box_to_bubble_interior(cleaned_img, det.box, other_boxes)
+
                 regions.append(
                     TextRegion(
                         id=region_id,
                         order=idx + 1,
-                        box=det.box,
+                        box=display_box,
                         cleanedBox=det.box.model_copy(),
                         englishText=ocr_res.text,
                         burmeseText="",
@@ -467,7 +613,7 @@ class PipelineOrchestrator:
             translator = get_translator(req.translator.provider)
             is_cli = req.translator.provider.startswith("cli_")
             batch_size = max(1, min(3, req.translator.batchPages if is_cli else 1))
-            context_summary = ""
+            rolling_history: list[str] = []
             completed = 0
             failed_pages = 0
 
@@ -610,8 +756,9 @@ class PipelineOrchestrator:
                                 for _, reg in items_to_translate
                             ]
 
+                            rolling_context_str = "\n".join(rolling_history[-5:])
                             rich_context = self._build_chapter_context(
-                                project, chunk_pages[0], rolling_summary=context_summary
+                                project, chunk_pages[0], rolling_summary=rolling_context_str
                             )
                             eff_glossary, eff_config = self._resolve_glossary_and_config(
                                 project, req.translator
@@ -672,7 +819,10 @@ class PipelineOrchestrator:
                             translated_list, new_summary = await translator.translate_batch(**kwargs)
                             by_id = {t.id: t.burmese for t in translated_list}
                             if new_summary:
-                                context_summary = new_summary
+                                page_label = ", ".join(p.filename for p in chunk_pages)
+                                rolling_history.append(f"[{page_label}] {new_summary.strip()}")
+                                if len(rolling_history) > 5:
+                                    rolling_history = rolling_history[-5:]
 
                             for _, reg in items_to_translate:
                                 if reg.id in by_id and by_id[reg.id]:

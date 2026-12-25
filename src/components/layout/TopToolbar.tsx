@@ -3,9 +3,11 @@ import {
   ArrowCounterClockwise,
   ArrowClockwise,
   ArrowLeft,
+  ArrowSquareOut,
   Export,
   Gauge,
   GearSix,
+  Keyboard,
   Lightning,
   Moon,
   Plus,
@@ -13,6 +15,7 @@ import {
   Sun,
   Translate,
 } from "@phosphor-icons/react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickMangaFilesNative } from "@/services/tauri";
 import { useStudioStore } from "@/stores/useStudioStore";
@@ -49,6 +52,8 @@ export const TopToolbar: React.FC = () => {
   const redo = useStudioStore((s) => s.redo);
   const setSettingsOpen = useStudioStore((s) => s.setSettingsOpen);
   const setExportOpen = useStudioStore((s) => s.setExportOpen);
+  const setShortcutsOpen = useStudioStore((s) => s.setShortcutsOpen);
+  const updateInfo = useStudioStore((s) => s.updateInfo);
   const showToast = useStudioStore((s) => s.showToast);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -287,8 +292,36 @@ export const TopToolbar: React.FC = () => {
         )}
       </div>
 
-      {/* Right: Theme + Settings + Export */}
+      {/* Right: Update + Shortcuts + Theme + Settings + Export */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {updateInfo && (
+          <button
+            type="button"
+            onClick={() => {
+              if (isTauriRuntime()) {
+                void openUrl(updateInfo.url).catch(() => window.open(updateInfo.url, "_blank"));
+              } else {
+                window.open(updateInfo.url, "_blank", "noopener,noreferrer");
+              }
+            }}
+            title={`New version v${updateInfo.version} available on GitHub Releases`}
+            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] hover:opacity-90 text-[11px] font-semibold cursor-pointer transition-opacity whitespace-nowrap"
+          >
+            <span>v{updateInfo.version}</span>
+            <ArrowSquareOut size={12} aria-hidden="true" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setShortcutsOpen(true)}
+          aria-label="Keyboard shortcuts"
+          title="Keyboard Shortcuts (?)"
+          className="h-8 w-8 rounded-md border studio-surface hover:border-[var(--color-border-strong)] inline-flex items-center justify-center cursor-pointer transition-colors"
+        >
+          <Keyboard size={15} aria-hidden="true" />
+        </button>
+
         <button
           type="button"
           onClick={toggleTheme}

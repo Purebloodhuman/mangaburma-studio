@@ -716,3 +716,39 @@ def test_series_glossary_store_merge_and_keep_names_prompt(tmp_path: Path):
 
     assert gs.delete_series(conan.id) is True
     assert gs.list_series() == []
+
+
+def test_bubble_interior_expansion_and_dark_bubble_cleanup():
+    from pipeline.orchestrator import expand_box_to_bubble_interior
+
+    # 1. White oval speech bubble (black border) with a tight OCR box inside
+    canvas = np.full((500, 500, 3), 220, dtype=np.uint8)
+    cv2.ellipse(canvas, (250, 250), (140, 110), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(canvas, (250, 250), (140, 110), 0, 0, 360, (15, 15, 15), 5)
+
+    tight = BoundingBox(x=200, y=215, w=100, h=70)
+    expanded = expand_box_to_bubble_interior(canvas, tight, [])
+    assert expanded.w > tight.w + 20
+    assert expanded.h > tight.h + 10
+    # Must stay strictly inside the black oval wall (110..390)
+    assert expanded.x >= 112 and expanded.x + expanded.w <= 388
+
+    # 2. Must NOT collide with an adjacent neighbor box
+    neighbor = BoundingBox(x=315, y=210, w=60, h=80)
+    expanded_safe = expand_box_to_bubble_interior(canvas, tight, [neighbor])
+    assert expanded_safe.x + expanded_safe.w <= neighbor.x + 2
+
+    # 3. Open uniform white background (no bubble border) must NOT expand wildly
+    open_bg = np.full((500, 500, 3), 255, dtype=np.uint8)
+    not_expanded = expand_box_to_bubble_interior(open_bg, tight, [])
+    assert not_expanded.w == tight.w and not_expanded.h == tight.h
+
+    # 4. Dark/inverted speech bubble with white text cleans back to deep black (< 55 luma)
+    dark_img = np.full((260, 260, 3), 255, dtype=np.uint8)
+    cv2.ellipse(dark_img, (130, 130), (105, 85), 0, 0, 360, (18, 18, 18), -1)
+    cv2.putText(dark_img, "WAIT!", (78, 142), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (245, 245, 245), 3, cv2.LINE_AA)
+    inp = HybridInpainter(force_cpu=True)
+    dark_box = BoundingBox(x=68, y=102, w=124, h=56)
+    cleaned_dark = inp.inpaint_region(dark_img, dark_box, mode="auto")
+    cleaned_med = float(np.median(cv2.cvtColor(cleaned_dark[105:155, 72:188], cv2.COLOR_BGR2GRAY)))
+    assert cleaned_med < 55.0

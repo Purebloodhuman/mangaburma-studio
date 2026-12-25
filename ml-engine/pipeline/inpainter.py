@@ -74,14 +74,20 @@ class HybridInpainter(BaseInpainter):
             )
 
         bg_std = float(np.mean(np.std(ring_pixels.astype(np.float32), axis=0)))
-        # Use bright 75th percentile on bright bubbles so stray dark starburst tips don't tint white bubbles gray
+        # Use bright 75th percentile on bright bubbles (avoids stray dark tips tinting white gray)
+        # and dark 25th percentile on dark/inverted bubbles (avoids white anti-aliased edges smudging black gray)
         ring_med = np.median(ring_pixels, axis=0)
-        if float(np.mean(ring_med)) > 175:
+        ring_luma = float(np.mean(ring_med))
+        if ring_luma > 175:
             bg_color = np.percentile(ring_pixels, 75, axis=0).astype(np.uint8)
+        elif ring_luma < 95:
+            bg_color = np.percentile(ring_pixels, 25, axis=0).astype(np.uint8)
         else:
             bg_color = ring_med.astype(np.uint8)
 
-        use_fast_fill = (mode == "fill") or (mode == "auto" and (bg_std < 26.0 or float(np.mean(ring_med)) > 225.0))
+        use_fast_fill = (mode == "fill") or (
+            mode == "auto" and (bg_std < 26.0 or ring_luma > 225.0 or ring_luma < 55.0)
+        )
 
         if use_fast_fill:
             filled = crop.copy()

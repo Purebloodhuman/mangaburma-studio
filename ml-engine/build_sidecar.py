@@ -39,9 +39,15 @@ def main() -> None:
         # Bundle RapidOCR YAML configs, default ONNX models & dictionaries
         "--collect-all",
         "rapidocr_onnxruntime",
-        # Bundle ONNX Runtime + DirectML native DLLs
-        "--collect-all",
+        # Bundle ONNX Runtime + DirectML native DLLs without bloating with onnxruntime.transformers
+        "--collect-binaries",
         "onnxruntime",
+        "--collect-data",
+        "onnxruntime",
+        "--hidden-import",
+        "onnxruntime.capi._pybind_state",
+        "--hidden-import",
+        "onnxruntime.capi.onnxruntime_pybind11_state",
         # Dynamic uvicorn / starlette / multipart imports
         "--hidden-import",
         "uvicorn.logging",
@@ -73,13 +79,33 @@ def main() -> None:
         "img2pdf",
         "--hidden-import",
         "pikepdf",
-        # Exclude test tooling & unused GUI libs to keep installer lean
+        # Exclude test tooling & unused heavy submodules to keep the Windows installer lean & fast
+        "--exclude-module",
+        "onnxruntime.transformers",
+        "--exclude-module",
+        "onnxruntime.quantization",
+        "--exclude-module",
+        "onnxruntime.tools",
         "--exclude-module",
         "pytest",
+        "--exclude-module",
+        "unittest",
+        "--exclude-module",
+        "pydoc",
+        "--exclude-module",
+        "doctest",
         "--exclude-module",
         "tkinter",
         "--exclude-module",
         "matplotlib",
+        "--exclude-module",
+        "scipy",
+        "--exclude-module",
+        "pandas",
+        "--exclude-module",
+        "sympy",
+        "--exclude-module",
+        "IPython",
         str(ml_dir / "server_entry.py"),
     ]
 

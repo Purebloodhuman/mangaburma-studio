@@ -62,6 +62,46 @@ const FORMAT_OPTIONS: {
   },
 ];
 
+const EXPORT_PREFS_KEY = "mangaburma_export_prefs_v1";
+
+interface SavedExportPrefs {
+  format: ExportFormat;
+  imageFormat: "png" | "jpg" | "webp";
+  quality: number;
+  maxWidth: number;
+  activePreset: string | null;
+  outputDir: string;
+  includeComicInfo: boolean;
+  stripWidthMode: "widest" | "narrowest" | "custom";
+  stripCustomWidth: number;
+  stripGapPx: number;
+  stripAutoSliceHeight: number;
+}
+
+const DEFAULT_EXPORT_PREFS: SavedExportPrefs = {
+  format: "cbz",
+  imageFormat: "png",
+  quality: 92,
+  maxWidth: 0,
+  activePreset: null,
+  outputDir: "",
+  includeComicInfo: true,
+  stripWidthMode: "widest",
+  stripCustomWidth: 1000,
+  stripGapPx: 0,
+  stripAutoSliceHeight: 0,
+};
+
+function loadSavedExportPrefs(): SavedExportPrefs {
+  try {
+    const raw = localStorage.getItem(EXPORT_PREFS_KEY);
+    if (!raw) return DEFAULT_EXPORT_PREFS;
+    return { ...DEFAULT_EXPORT_PREFS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_EXPORT_PREFS;
+  }
+}
+
 export const ExportModal: React.FC = () => {
   const {
     exportOpen,
@@ -73,22 +113,58 @@ export const ExportModal: React.FC = () => {
     showToast,
   } = useStudioStore();
 
-  const [format, setFormat] = useState<ExportFormat>("cbz");
-  const [imageFormat, setImageFormat] = useState<"png" | "jpg" | "webp">("png");
-  const [quality, setQuality] = useState(92);
-  const [maxWidth, setMaxWidth] = useState<number>(0); // 0 = original native resolution
-  const [activePreset, setActivePreset] = useState<string | null>(null);
-  const [outputDir, setOutputDir] = useState<string>("");
+  const initial = loadSavedExportPrefs();
+  const [format, setFormat] = useState<ExportFormat>(initial.format);
+  const [imageFormat, setImageFormat] = useState<"png" | "jpg" | "webp">(initial.imageFormat);
+  const [quality, setQuality] = useState(initial.quality);
+  const [maxWidth, setMaxWidth] = useState<number>(initial.maxWidth); // 0 = original native resolution
+  const [activePreset, setActivePreset] = useState<string | null>(initial.activePreset);
+  const [outputDir, setOutputDir] = useState<string>(initial.outputDir);
   const [outputFilename, setOutputFilename] = useState<string>("");
-  const [includeComicInfo, setIncludeComicInfo] = useState(true);
-  const [stripWidthMode, setStripWidthMode] = useState<"widest" | "narrowest" | "custom">("widest");
-  const [stripCustomWidth, setStripCustomWidth] = useState(1000);
-  const [stripGapPx, setStripGapPx] = useState(0);
-  const [stripAutoSliceHeight, setStripAutoSliceHeight] = useState(0);
+  const [includeComicInfo, setIncludeComicInfo] = useState(initial.includeComicInfo);
+  const [stripWidthMode, setStripWidthMode] = useState<"widest" | "narrowest" | "custom">(
+    initial.stripWidthMode
+  );
+  const [stripCustomWidth, setStripCustomWidth] = useState(initial.stripCustomWidth);
+  const [stripGapPx, setStripGapPx] = useState(initial.stripGapPx);
+  const [stripAutoSliceHeight, setStripAutoSliceHeight] = useState(initial.stripAutoSliceHeight);
 
   const [exporting, setExporting] = useState(false);
   const [progressText, setProgressText] = useState("");
   const [result, setResult] = useState<ExportResult | null>(null);
+
+  useEffect(() => {
+    try {
+      const payload: SavedExportPrefs = {
+        format,
+        imageFormat,
+        quality,
+        maxWidth,
+        activePreset,
+        outputDir,
+        includeComicInfo,
+        stripWidthMode,
+        stripCustomWidth,
+        stripGapPx,
+        stripAutoSliceHeight,
+      };
+      localStorage.setItem(EXPORT_PREFS_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+  }, [
+    format,
+    imageFormat,
+    quality,
+    maxWidth,
+    activePreset,
+    outputDir,
+    includeComicInfo,
+    stripWidthMode,
+    stripCustomWidth,
+    stripGapPx,
+    stripAutoSliceHeight,
+  ]);
 
   const applyPreset = (
     id: string,

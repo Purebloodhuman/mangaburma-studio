@@ -25,6 +25,20 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
+export const APP_VERSION = "0.1.1";
+const GITHUB_LATEST_RELEASE_URL =
+  "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
 
 function loadTheme(): "dark" | "light" {
   try {
@@ -167,6 +181,8 @@ interface StudioState {
   settingsOpen: boolean;
   settingsTab: "providers" | "models" | "general";
   exportOpen: boolean;
+  shortcutsOpen: boolean;
+  updateInfo: { version: string; url: string } | null;
   toast: { type: "info" | "success" | "error"; text: string } | null;
 
   // Translator preferences
@@ -196,6 +212,8 @@ interface StudioState {
   setRightTab: (tab: "translations" | "style" | "glossary") => void;
   setSettingsOpen: (open: boolean, tab?: "providers" | "models" | "general") => void;
   setExportOpen: (open: boolean) => void;
+  setShortcutsOpen: (open: boolean) => void;
+  checkForUpdates: () => Promise<void>;
   showToast: (text: string, type?: "info" | "success" | "error") => void;
 
   // Project mutations (with undo + debounced autosave)
@@ -208,6 +226,8 @@ interface StudioState {
   applyStyleToPage: (pageId: string, patch: Partial<TextStyle>) => void;
   applyStyleToChapter: (patch: Partial<TextStyle>) => void;
   addManualRegion: (pageId: string, box: BoundingBox) => TextRegion | null;
+  splitRegion: (pageId: string, regionId: string, axis?: "vertical" | "horizontal") => void;
+  mergeRegions: (pageId: string, primaryId: string, secondaryId: string) => void;
   deleteRegionWithRestore: (pageId: string, regionId: string) => Promise<void>;
   togglePageExcluded: (pageId: string) => void;
   setReadingDirection: (dir: "rtl" | "ltr") => void;
@@ -276,6 +296,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   settingsOpen: false,
   settingsTab: "providers",
   exportOpen: false,
+  shortcutsOpen: false,
+  updateInfo: null,
   toast: null,
 
   prefs: loadPrefs(),
@@ -424,6 +446,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setSettingsOpen: (settingsOpen, tab) =>
     set((s) => ({ settingsOpen, settingsTab: tab || s.settingsTab })),
   setExportOpen: (exportOpen) => set({ exportOpen }),
+  setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+
+  checkForUpdates: async () => {
+    try {
+      const resp = await fetch(GITHUB_LATEST_RELEASE_URL, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { tag_name?: string; html_url?: string };
+      const latestTag = (data.tag_name || "").trim();
+      const releaseUrl = (data.html_url || "").trim();
+      if (latestTag && releaseUrl && compareSemver(latestTag, APP_VERSION) > 0) {
+        set({ updateInfo: { version: latestTag.replace(/^v/i, ""), url: releaseUrl } });
+      }
+    } catch {
+      // Offline or rate-limited — fail silently
+    }
+  },
 
   showToast: (text, type = "info") => {
     set({ toast: { text, type } });
@@ -587,6 +627,117 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }, true);
     set({ selectedRegionId: newRegion.id, canvasTool: "select" });
     return newRegion;
+  },
+
+  splitRegion: (pageId, regionId, axis) => {
+    const current = get().project;
+    if (!current) return;
+    const page = current.pages.find((p) => p.id === pageId);
+    const orig = page?.regions.find((r) => r.id === regionId && !r.deleted);
+    if (!page || !orig) return;
+
+    const chosenAxis = axis || (orig.box.w >= orig.box.h * 0.9 ? "vertical" : "horizontal");
+    const gap = 4;
+    let firstBox: BoundingBox;
+    let secondBox: BoundingBox;
+
+    if (chosenAxis === "vertical") {
+      const halfW = Math.max(24, Math.floor((orig.box.w - gap) / 2));
+      // For RTL manga, right column is read #1 and left column is read #2
+      if (current.readingDirection === "rtl") {
+        firstBox = { x: orig.box.x + orig.box.w - halfW, y: orig.box.y, w: halfW, h: orig.box.h };
+        secondBox = { x: orig.box.x, y: orig.box.y, w: halfW, h: orig.box.h };
+      } else {
+        firstBox = { x: orig.box.x, y: orig.box.y, w: halfW, h: orig.box.h };
+        secondBox = { x: orig.box.x + orig.box.w - halfW, y: orig.box.y, w: halfW, h: orig.box.h };
+      }
+    } else {
+      const halfH = Math.max(20, Math.floor((orig.box.h - gap) / 2));
+      firstBox = { x: orig.box.x, y: orig.box.y, w: orig.box.w, h: halfH };
+      secondBox = { x: orig.box.x, y: orig.box.y + orig.box.h - halfH, w: orig.box.w, h: halfH };
+    }
+
+    const splitText = (txt: string): [string, string] => {
+      const trimmed = txt.trim();
+      if (!trimmed) return ["", ""];
+      const lines = trimmed.split(/\r?\n/).filter(Boolean);
+      if (lines.length >= 2) {
+        const mid = Math.ceil(lines.length / 2);
+        return [lines.slice(0, mid).join("\n"), lines.slice(mid).join("\n")];
+      }
+      const mid = Math.floor(trimmed.length / 2);
+      const breakIdx = trimmed.indexOf(" ", mid);
+      if (breakIdx > 0 && breakIdx < trimmed.length - 2) {
+        return [trimmed.slice(0, breakIdx).trim(), trimmed.slice(breakIdx + 1).trim()];
+      }
+      return [trimmed, ""];
+    };
+
+    const [eng1, eng2] = splitText(orig.englishText);
+    const [bur1, bur2] = splitText(orig.burmeseText);
+    const newId = `${pageId}_s${Date.now().toString(36)}`;
+
+    get().applyProjectMutation((draft) => {
+      const p = draft.pages.find((pg) => pg.id === pageId);
+      if (!p) return;
+      const idx = p.regions.findIndex((r) => r.id === regionId);
+      if (idx === -1) return;
+      const target = p.regions[idx];
+      target.box = firstBox;
+      target.englishText = eng1;
+      target.burmeseText = bur1;
+
+      const sibling: TextRegion = {
+        ...JSON.parse(JSON.stringify(target)),
+        id: newId,
+        box: secondBox,
+        cleanedBox: null,
+        maskFile: null,
+        englishText: eng2,
+        burmeseText: bur2,
+      };
+      p.regions.splice(idx + 1, 0, sibling);
+      p.regions.forEach((r, i) => {
+        r.order = i + 1;
+      });
+    }, true);
+
+    set({ selectedRegionId: regionId });
+    get().showToast("Split box into 2 regions (Ctrl+Z to undo).", "info");
+  },
+
+  mergeRegions: (pageId, primaryId, secondaryId) => {
+    if (primaryId === secondaryId) return;
+    const current = get().project;
+    if (!current) return;
+    const page = current.pages.find((p) => p.id === pageId);
+    const r1 = page?.regions.find((r) => r.id === primaryId && !r.deleted);
+    const r2 = page?.regions.find((r) => r.id === secondaryId && !r.deleted);
+    if (!page || !r1 || !r2) return;
+
+    const minX = Math.min(r1.box.x, r2.box.x);
+    const minY = Math.min(r1.box.y, r2.box.y);
+    const maxX = Math.max(r1.box.x + r1.box.w, r2.box.x + r2.box.w);
+    const maxY = Math.max(r1.box.y + r1.box.h, r2.box.y + r2.box.h);
+    const unionBox: BoundingBox = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+
+    const joinText = (a: string, b: string, sep: string) =>
+      [a.trim(), b.trim()].filter(Boolean).join(sep);
+
+    get().applyProjectMutation((draft) => {
+      const p = draft.pages.find((pg) => pg.id === pageId);
+      if (!p) return;
+      const first = p.regions.find((r) => r.id === primaryId);
+      const second = p.regions.find((r) => r.id === secondaryId);
+      if (!first || !second) return;
+      first.box = unionBox;
+      first.englishText = joinText(first.englishText, second.englishText, " ");
+      first.burmeseText = joinText(first.burmeseText, second.burmeseText, " ");
+      second.deleted = true;
+    }, true);
+
+    set({ selectedRegionId: primaryId });
+    get().showToast("Merged 2 boxes into one (Ctrl+Z to undo).", "success");
   },
 
   deleteRegionWithRestore: async (pageId, regionId) => {

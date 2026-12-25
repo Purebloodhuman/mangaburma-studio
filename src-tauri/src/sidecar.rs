@@ -61,6 +61,7 @@ impl SidecarManager {
             let ml_dir = resolve_ml_engine_dir()?;
             let python_bin = resolve_python_binary(&ml_dir);
             let mut c = Command::new(&python_bin);
+            #[allow(unused_mut)]
             let mut args = vec![
                 "-m",
                 "uvicorn",

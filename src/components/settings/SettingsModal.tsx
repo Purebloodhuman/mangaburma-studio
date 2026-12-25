@@ -925,6 +925,9 @@ export const SettingsModal: React.FC = () => {
                   ["Pan Canvas", "Space + Drag"],
                   ["Nudge Selected Box", "Arrow / Shift+Arrow"],
                   ["Delete Box & Restore Art", "Delete"],
+                  ["Translate Current Page", "Ctrl + T"],
+                  ["Open Export Modal", "Ctrl + E"],
+                  ["Shortcuts Cheat Sheet", "?"],
                   ["Undo / Redo", "Ctrl+Z / Ctrl+Y"],
                 ].map(([action, key]) => (
                   <div

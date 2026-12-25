@@ -151,7 +151,7 @@ def build_manga_system_prompt(
         f"{names_rule}"
         f"6. REGISTER & STYLE: {tone_guidance}\n"
         "7. CONCISENESS FOR BUBBLES: Keep dialogue punchy and natural so it fits cleanly inside manga speech bubbles (while still translating the full meaning without dropping clauses).\n"
-        "8. STRICT JSON OUTPUT: Output ONLY valid JSON matching the required schema: {\"translations\": [{\"id\": \"...\", \"burmese\": \"...\"}], \"summary\": \"1-2 sentence English summary of who spoke and what happened on this page for the next page\"}. Every input region id MUST appear exactly once."
+        "8. CONSISTENT CHAPTER PRONOUNS & STRICT JSON OUTPUT: Follow any prior Rolling Chapter Context so character pronouns (ငါ/မင်း/နင်/ကျွန်တော်/ခင်ဗျား/ရှင်) and politeness stay consistent across pages. Output ONLY valid JSON matching the required schema: {\"translations\": [{\"id\": \"...\", \"burmese\": \"...\"}], \"summary\": \"1-2 concise sentences noting who spoke, key plot clues, and Burmese pronoun/politeness register used for the next page\"}. Every input region id MUST appear exactly once."
         f"{glossary_block}"
     )
 

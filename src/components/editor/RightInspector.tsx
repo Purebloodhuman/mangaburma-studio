@@ -828,6 +828,110 @@ export const RightInspector: React.FC = () => {
                 </div>
               </div>
 
+              {/* 1-Click Burmese Style Presets */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] studio-muted block">Quick Style Presets</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      {
+                        label: "Dialogue",
+                        patch: {
+                          fontFamily: "Noto Sans Myanmar",
+                          bold: false,
+                          italic: false,
+                          color: "#111111",
+                          strokeColor: "#FFFFFF",
+                          strokeWidth: 0,
+                          align: "center" as const,
+                          bgOverride: null,
+                          autoFit: true,
+                        },
+                      },
+                      {
+                        label: "Shout",
+                        patch: {
+                          fontFamily: "Noto Sans Myanmar",
+                          bold: true,
+                          italic: false,
+                          color: "#111111",
+                          strokeColor: "#FFFFFF",
+                          strokeWidth: 1.5,
+                          align: "center" as const,
+                          bgOverride: null,
+                          autoFit: true,
+                        },
+                      },
+                      {
+                        label: "Narration",
+                        patch: {
+                          fontFamily: "Noto Serif Myanmar",
+                          bold: false,
+                          italic: false,
+                          color: "#111111",
+                          strokeColor: "#FFFFFF",
+                          strokeWidth: 0,
+                          align: "left" as const,
+                          bgOverride: null,
+                          autoFit: true,
+                        },
+                      },
+                      {
+                        label: "Whisper",
+                        patch: {
+                          fontFamily: "Padauk",
+                          bold: false,
+                          italic: true,
+                          color: "#444444",
+                          strokeColor: "#FFFFFF",
+                          strokeWidth: 0,
+                          align: "center" as const,
+                          bgOverride: null,
+                          autoFit: true,
+                        },
+                      },
+                      {
+                        label: "Dark Bubble",
+                        patch: {
+                          fontFamily: "Noto Sans Myanmar",
+                          bold: false,
+                          italic: false,
+                          color: "#FAFAFA",
+                          strokeColor: "#09090B",
+                          strokeWidth: 2.2,
+                          align: "center" as const,
+                          bgOverride: null,
+                          autoFit: true,
+                        },
+                      },
+                      {
+                        label: "SFX Halo",
+                        patch: {
+                          fontFamily: "Noto Sans Myanmar",
+                          bold: true,
+                          italic: false,
+                          color: "#111111",
+                          strokeColor: "#FFFFFF",
+                          strokeWidth: 3.5,
+                          align: "center" as const,
+                          bgOverride: null,
+                          autoFit: true,
+                        },
+                      },
+                    ]
+                  ).map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => updateRegionStyle(page.id, selectedRegion.id, preset.patch)}
+                      className="px-2 py-1.5 rounded-lg border studio-surface hover:border-[var(--color-brand)] hover:text-[var(--color-brand-text)] text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="space-y-1.5">
                 <label className="text-[11px] studio-muted block">Myanmar Unicode Font</label>
                 <select

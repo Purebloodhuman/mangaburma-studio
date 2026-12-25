@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import { SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { InteractiveCanvas } from "@/components/canvas/InteractiveCanvas";
+import { ShortcutsOverlay } from "@/components/common/ShortcutsOverlay";
 import { RightInspector } from "@/components/editor/RightInspector";
 import { ExportModal } from "@/components/export/ExportModal";
 import { PagesSidebar } from "@/components/layout/PagesSidebar";
@@ -16,6 +17,7 @@ export const App: React.FC = () => {
   const hasProject = useStudioStore((s) => Boolean(s.project));
   const toast = useStudioStore((s) => s.toast);
   const bootstrap = useStudioStore((s) => s.bootstrap);
+  const checkForUpdates = useStudioStore((s) => s.checkForUpdates);
   const undo = useStudioStore((s) => s.undo);
   const redo = useStudioStore((s) => s.redo);
 
@@ -25,13 +27,43 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void bootstrap();
-  }, [bootstrap]);
+    void checkForUpdates();
+  }, [bootstrap, checkForUpdates]);
 
-  // Global Undo / Redo shortcuts
+  // Global shortcuts: Ctrl+Z/Y undo/redo, Ctrl+T translate current page, Ctrl+E export, ? shortcuts cheat sheet
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const st = useStudioStore.getState();
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.code === "KeyE" || e.key.toLowerCase() === "e") {
+          if (st.project && st.project.pages.length > 0 && !st.settingsOpen) {
+            e.preventDefault();
+            st.setExportOpen(true);
+            return;
+          }
+        }
+        if (e.code === "KeyT" || e.key.toLowerCase() === "t") {
+          if (st.project && st.activePageId && !st.job.active && !st.settingsOpen && !st.exportOpen) {
+            e.preventDefault();
+            void st.startTranslation([st.activePageId]);
+            return;
+          }
+        }
+      }
+
+      if (isTyping) return;
+
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!st.settingsOpen && !st.exportOpen) {
+          e.preventDefault();
+          st.setShortcutsOpen(!st.shortcutsOpen);
+          return;
+        }
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -93,6 +125,7 @@ export const App: React.FC = () => {
 
       <SettingsModal />
       <ExportModal />
+      <ShortcutsOverlay />
 
       {/* Studio Toast */}
       {toast && (
