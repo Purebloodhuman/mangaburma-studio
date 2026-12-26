@@ -737,9 +737,9 @@ export const SettingsModal: React.FC = () => {
                         Automatically retries <code>429</code> rate limits (honoring server <code>Retry-After</code>), <code>5xx</code> overloads, network timeouts, malformed JSON, and safety-blocked panel images (text-only fallback) with exponential backoff + jitter.
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <label className="space-y-1">
-                        <span className="studio-muted block">Batch Concurrency (Cloud)</span>
+                        <span className="studio-muted block">Parallel Workers (Cloud & Local CLIs)</span>
                         <select
                           value={prefs.parallelPages ?? 1}
                           onChange={(e) =>
@@ -747,8 +747,26 @@ export const SettingsModal: React.FC = () => {
                           }
                           className="w-full h-8 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
                         >
-                          <option value={1}>1× Sequential (Strict Context)</option>
-                          <option value={2}>2× Fast Parallel (~2× Faster)</option>
+                          <option value={1}>1× Sequential (Strict Story Context)</option>
+                          <option value={2}>2× Fast Parallel (Recommended Speedup)</option>
+                          <option value={3}>3× Max Speed (High Quota / Fast PC)</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="studio-muted block">Page Image Context (768px Visual Check)</span>
+                        <select
+                          value={prefs.pageContextMode ?? "auto"}
+                          onChange={(e) =>
+                            updatePrefs({
+                              pageContextMode: e.target.value as "auto" | "always" | "off",
+                            })
+                          }
+                          className="w-full h-8 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
+                        >
+                          <option value="auto">Auto (Send 768px Image Only When Needed)</option>
+                          <option value="always">Always Send 768px Page Image</option>
+                          <option value="off">Off (Text-Only — Fastest & Lowest Tokens)</option>
                         </select>
                       </label>
 

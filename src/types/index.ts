@@ -5,6 +5,7 @@ export type RegionType = "bubble" | "narration" | "floating" | "manual";
 export type DetectionScope = "bubbles_only" | "bubbles_and_margins" | "all_including_sfx";
 export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type VisionFallbackMode = "off" | "auto" | "always";
+export type PageContextMode = "auto" | "always" | "off";
 export type CompareMode = "translated" | "original" | "cleaned" | "split";
 export type CanvasTool = "select" | "draw_box" | "clean_brush";
 export type CleanupShape = "brush" | "rect";
@@ -124,6 +125,7 @@ export interface TranslatorConfig {
   visionApiKey: string;
   batchPages: number;
   parallelPages?: number;
+  pageContextMode?: PageContextMode;
   forceCpu: boolean;
   detectionScope: DetectionScope;
   keepNamesInEnglish: boolean;

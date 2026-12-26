@@ -11,6 +11,7 @@ RegionType = Literal["bubble", "narration", "floating", "manual"]
 DetectionScope = Literal["bubbles_only", "bubbles_and_margins", "all_including_sfx"]
 ReasoningEffort = Literal["default", "off", "low", "medium", "high", "xhigh", "max"]
 VisionFallbackMode = Literal["off", "auto", "always"]
+PageContextMode = Literal["auto", "always", "off"]
 ProviderId = Literal[
     "gemini",
     "openai",
@@ -127,6 +128,7 @@ class TranslatorConfig(BaseModel):
     visionApiKey: str = ""
     batchPages: int = 1
     parallelPages: int = Field(default=1, ge=1, le=3)
+    pageContextMode: PageContextMode = "auto"
     forceCpu: bool = False
     detectionScope: DetectionScope = "bubbles_and_margins"
     keepNamesInEnglish: bool = False

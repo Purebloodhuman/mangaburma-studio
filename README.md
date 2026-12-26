@@ -4,11 +4,11 @@
 
 ## Download (Windows & macOS)
 Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
-- **Windows Installer:** `MangaBurma Studio_0.1.3_x64-setup.exe`
-- **Windows Portable (No Install):** `MangaBurma-Studio-v0.1.3-windows-x64-portable.zip` (unzip & run)
-- **macOS (Apple Silicon):** `MangaBurma Studio_0.1.3_aarch64.dmg`
+- **Windows Installer:** `MangaBurma Studio_0.1.4_x64-setup.exe`
+- **Windows Portable (No Install):** `MangaBurma-Studio-v0.1.4-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `MangaBurma Studio_0.1.4_aarch64.dmg`
 
-## Highlights (v0.1.3)
+## Highlights (v0.1.4)
 - **Local-First, Zero Login:** Upload manga images, folders, or ZIP/CBZ chapters with automatic local workspace saving (`project.json`, `originals/`, `cleaned/`, `masks/`).
 - **Hybrid Local Vision + Cloud APIs + Local CLI Agents:**
   - **Local ONNX Pipeline:** English-tuned RapidOCR (`en_PP-OCRv3`), vertical margin & two-column double-bubble splitting, automatic full bubble-interior expansion, dark/inverted speech bubble auto-styling, 3-mode Text Detection Scope (`Dialogue Only`, `Dialogue + Margins`, `All + SFX & Signs`), cover/page exclusion, and DirectML GPU acceleration on Windows.

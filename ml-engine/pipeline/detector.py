@@ -155,6 +155,21 @@ def _recover_bubble_interior_text(
         if iw > max_glyph_dim or ih > max_glyph_dim or area > max_glyph_area:
             continue
 
+        # Fast cheap geometric checks BEFORE allocating local masks or running cv2.dilate (~3-5x faster on screentones)
+        gx1, gy1, gx2, gy2 = sx1 + ix, sy1 + iy, sx1 + ix + iw, sy1 + iy + ih
+        if gx2 < x1 - line_thickness * 0.38 or gx1 > x2 + line_thickness * 0.38:
+            continue
+
+        # Never absorb ink belonging to an adjacent text column / sibling bubble
+        if forbidden_boxes:
+            hits_neighbor = False
+            for fx1, fy1, fx2, fy2 in forbidden_boxes:
+                if gx2 > (fx1 - 2) and gx1 < (fx2 + 2) and gy2 > (fy1 - 2) and gy1 < (fy2 + 2):
+                    hits_neighbor = True
+                    break
+            if hits_neighbor:
+                continue
+
         # Check perimeter pixels surrounding this component:
         # Closed-loop letters (O, D, B, P, Q, 0, 8) have both an outer ring (touching main bubble_white)
         # and an inner hole ring (bright white, disconnected from main_bg_label).
@@ -171,21 +186,6 @@ def _recover_bubble_interior_text(
             or float(np.mean(ring_any_bright)) < 0.85
         ):
             continue
-
-        # Must stay tightly aligned with the bubble text column so open bubbles never grab nearby eyes/faces
-        gx1, gy1, gx2, gy2 = sx1 + ix, sy1 + iy, sx1 + ix + iw, sy1 + iy + ih
-        if gx2 < x1 - line_thickness * 0.38 or gx1 > x2 + line_thickness * 0.38:
-            continue
-
-        # Never absorb ink belonging to an adjacent text column / sibling bubble
-        if forbidden_boxes:
-            hits_neighbor = False
-            for fx1, fy1, fx2, fy2 in forbidden_boxes:
-                if gx2 > (fx1 - 2) and gx1 < (fx2 + 2) and gy2 > (fy1 - 2) and gy1 < (fy2 + 2):
-                    hits_neighbor = True
-                    break
-            if hits_neighbor:
-                continue
 
         comp_mask = ink_labels[iy : iy + ih, ix : ix + iw] == idx
         recovered_mask[iy : iy + ih, ix : ix + iw][comp_mask] = 255

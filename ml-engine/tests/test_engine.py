@@ -815,3 +815,89 @@ async def test_parallel_cloud_translation_wave(tmp_path: Path, monkeypatch):
     assert all(p.status == "review" for p in saved.pages)
     assert saved.pages[0].regions[0].burmeseText.startswith("မင်္ဂလာပါ")
     assert saved.pages[1].regions[0].burmeseText.startswith("မင်္ဂလာပါ")
+
+
+@pytest.mark.asyncio
+async def test_zero_reencode_import_and_parallel_cli_and_ram_brush_cache(tmp_path: Path, monkeypatch):
+    import asyncio
+    from core import projects as projects_mod
+    from core.interfaces import TranslatedItem
+    from core.schemas import TextRegion, TranslateJobRequest, TranslatorConfig
+    from pipeline import orchestrator as orch_mod
+
+    temp_store = ProjectStore(tmp_path / "projects_v014")
+    monkeypatch.setattr(projects_mod, "project_store", temp_store)
+    monkeypatch.setattr(orch_mod, "project_store", temp_store)
+
+    # 1. Zero-reencode chapter import preserves exact original PNG bytes verbatim!
+    img = np.full((260, 260, 3), 255, dtype=np.uint8)
+    cv2.putText(img, "TEST", (40, 140), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (10, 10, 10), 3, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    orig_bytes = buf.tobytes()
+
+    proj = temp_store.create_project("v014 Perf Test")
+    proj = temp_store.add_image_bytes(
+        proj.id,
+        [("01.png", orig_bytes), ("02.png", orig_bytes), ("03.png", orig_bytes)],
+    )
+    stored_p1 = temp_store.resolve_asset_path(proj.id, proj.pages[0].originalFile).read_bytes()
+    assert stored_p1 == orig_bytes
+
+    # 2. Parallel 3x local CLI wave (cli_agy) runs all 3 isolated workers concurrently & honors pageContextMode='off'
+    for idx, pg in enumerate(proj.pages, start=1):
+        pg.cleanedFile = pg.originalFile
+        pg.regions = [
+            TextRegion(
+                id=f"{pg.id}_r1",
+                order=1,
+                box=BoundingBox(x=20, y=20, w=120, h=60),
+                englishText=f"LINE {idx}",
+                ocrConfidence=0.98,
+            )
+        ]
+    temp_store.save_project(proj)
+
+    seen_images: list[int] = []
+
+    class FakeAgyCLI:
+        async def translate_batch(self, items, page_images=None, **kwargs):
+            seen_images.append(len(page_images or []))
+            await asyncio.sleep(0.04)
+            return (
+                [TranslatedItem(id=it.id, burmese=f"မြန်မာ {it.english}") for it in items],
+                f"CLI summary {items[0].id}",
+            )
+
+    monkeypatch.setattr(orch_mod, "get_translator", lambda _prov: FakeAgyCLI())
+    orch = orch_mod.PipelineOrchestrator()
+    req = TranslateJobRequest(
+        pageIds=[p.id for p in proj.pages],
+        translator=TranslatorConfig(
+            provider="cli_agy",
+            batchPages=1,
+            parallelPages=3,
+            pageContextMode="off",
+            requestDelaySec=0,
+        ),
+        skipVision=True,
+    )
+    job = orch.start_job(proj.id, req)
+    await orch._tasks[job.id]
+    assert job.status == "done"
+    assert seen_images == [0, 0, 0]
+    saved = temp_store.load_project(proj.id)
+    assert all(p.status == "review" for p in saved.pages)
+
+    # 3. In-RAM brush cache serves consecutive brush dabs cleanly & invalidates on Undo
+    p1 = saved.pages[0]
+    orch.apply_manual_cleanup(
+        proj.id, p1.id, shape="brush", mode="white", points=[(60.0, 125.0)], radius=24.0
+    )
+    assert (proj.id, p1.id) in orch._pixel_cache
+    orch.apply_manual_cleanup(
+        proj.id, p1.id, shape="brush", mode="white", points=[(120.0, 125.0)], radius=24.0
+    )
+    assert (proj.id, p1.id) in orch._pixel_cache
+    orch.undo_manual_cleanup(proj.id, p1.id)
+    assert (proj.id, p1.id) not in orch._pixel_cache

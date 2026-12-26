@@ -59,7 +59,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.3", lifespan=_lifespan)
+app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.4", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
@@ -196,6 +197,77 @@ class PipelineOrchestrator:
         # Per-(project_id, page_id) undo/redo stacks of cleaned PNG snapshots (up to 20 steps)
         self._cleanup_undo: dict[tuple[str, str], list[bytes]] = {}
         self._cleanup_redo: dict[tuple[str, str], list[bytes]] = {}
+        # 2-page LRU RAM pixel cache so consecutive Clean Up brush strokes skip 2x 4K PNG disk decodes
+        self._pixel_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+
+    def _invalidate_pixel_cache(self, project_id: str, page_id: str) -> None:
+        self._pixel_cache.pop((project_id, page_id), None)
+
+    def _load_page_pixels(
+        self,
+        project_id: str,
+        page_id: str,
+        orig_path: Path,
+        cleaned_path: Path,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        key = (project_id, page_id)
+        orig_mtime = orig_path.stat().st_mtime if orig_path.exists() else 0.0
+        clean_mtime = cleaned_path.stat().st_mtime if cleaned_path.exists() else 0.0
+        entry = self._pixel_cache.get(key)
+        if entry is not None and entry["orig_mtime"] == orig_mtime:
+            self._pixel_cache.move_to_end(key)
+            orig_bgr = entry["orig_bgr"]
+            if cleaned_path.exists():
+                if entry["clean_mtime"] == clean_mtime and entry["cleaned_bgr"] is not None:
+                    return orig_bgr, entry["cleaned_bgr"]
+                cleaned_bgr = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+                if cleaned_bgr is None:
+                    cleaned_bgr = orig_bgr.copy()
+                entry["cleaned_bgr"] = cleaned_bgr
+                entry["clean_mtime"] = clean_mtime
+                return orig_bgr, cleaned_bgr
+            return orig_bgr, orig_bgr.copy()
+
+        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if orig_bgr is None:
+            raise RuntimeError("Failed to load original page image")
+        cleaned_bgr = (
+            cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+            if cleaned_path.exists()
+            else orig_bgr.copy()
+        )
+        if cleaned_bgr is None:
+            cleaned_bgr = orig_bgr.copy()
+        self._pixel_cache[key] = {
+            "orig_bgr": orig_bgr,
+            "orig_mtime": orig_mtime,
+            "cleaned_bgr": cleaned_bgr,
+            "clean_mtime": clean_mtime,
+        }
+        self._pixel_cache.move_to_end(key)
+        while len(self._pixel_cache) > 2:
+            self._pixel_cache.popitem(last=False)
+        return orig_bgr, cleaned_bgr
+
+    def _store_cleaned_pixels(
+        self,
+        project_id: str,
+        page_id: str,
+        orig_bgr: np.ndarray,
+        orig_path: Path,
+        cleaned_bgr: np.ndarray,
+        cleaned_path: Path,
+    ) -> None:
+        key = (project_id, page_id)
+        self._pixel_cache[key] = {
+            "orig_bgr": orig_bgr,
+            "orig_mtime": orig_path.stat().st_mtime if orig_path.exists() else 0.0,
+            "cleaned_bgr": cleaned_bgr,
+            "clean_mtime": cleaned_path.stat().st_mtime if cleaned_path.exists() else 0.0,
+        }
+        self._pixel_cache.move_to_end(key)
+        while len(self._pixel_cache) > 2:
+            self._pixel_cache.popitem(last=False)
 
     def warmup(self) -> None:
         """Pre-warm RapidOCR ONNX sessions silently after sidecar startup to avoid Page 1 cold stall."""
@@ -453,6 +525,7 @@ class PipelineOrchestrator:
             futs.append(io_pool.submit(cv2.imwrite, str(pdir / cleaned_rel), cleaned_img, FAST_PNG_PARAMS))
             for fut in futs:
                 fut.result()
+        self._invalidate_pixel_cache(project_id, page_id)
         return cleaned_rel, regions
 
     async def _maybe_vision_fallback(
@@ -527,17 +600,45 @@ class PipelineOrchestrator:
         eff_config = config.model_copy(update={"keepNamesInEnglish": keep_names})
         return merged, eff_config
 
+    @staticmethod
+    def _should_attach_page_image(
+        regions: list[TextRegion], mode: str = "auto"
+    ) -> bool:
+        """
+        Decide whether to attach a 768px page image for multimodal visual context:
+          - 'off':    never attach (fastest text-only mode)
+          - 'always': always attach 768px numbered page image
+          - 'auto':   attach whenever any bubble has lower OCR confidence (<0.90),
+                      vision fallback flag, non-bubble type, or very short ambiguous text
+        """
+        if mode == "off":
+            return False
+        if mode == "always":
+            return True
+        for r in regions:
+            if r.deleted:
+                continue
+            if (
+                r.needsVisionFallback
+                or r.ocrConfidence < 0.90
+                or r.regionType != "bubble"
+                or len((r.englishText or "").strip()) <= 3
+            ):
+                return True
+        return False
+
     def _build_page_context_jpeg(
         self,
         project_id: str,
         page: PageRecord,
         numbered_regions: Optional[list[TextRegion]] = None,
         start_index: int = 1,
+        max_dim: int = 768,
     ) -> Optional[bytes]:
         """
-        Encode a crisp <=1024px JPEG of the original manga page with numbered #1, #2, ...
-        markers around each target region so multimodal LLMs (Gemini, agy CLI, etc.) can
-        visually verify English lettering and self-correct OCR typos in the same call.
+        Encode a crisp, lightweight <=768px JPEG of the original manga page with numbered
+        #1, #2, ... markers (~45% fewer vision tokens than 1024px while keeping English lettering
+        and facial expressions sharp for Gemini / OpenAI / Claude / agy CLI).
         """
         try:
             orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
@@ -546,7 +647,7 @@ class PipelineOrchestrator:
                 return None
             h, w = img.shape[:2]
             max_side = max(h, w)
-            scale = 1024.0 / float(max_side) if max_side > 1024 else 1.0
+            scale = float(max_dim) / float(max_side) if max_side > max_dim else 1.0
             if scale < 1.0:
                 img = cv2.resize(
                     img,
@@ -563,22 +664,22 @@ class PipelineOrchestrator:
                     y2 = max(y1 + 1, min(sh - 1, int(round((reg.box.y + reg.box.h) * scale))))
                     cv2.rectangle(img, (x1, y1), (x2, y2), (0, 140, 255), 2)
                     label = f"#{idx}"
-                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-                    by1 = max(0, y1 - th - 6)
-                    bx2 = min(sw - 1, x1 + tw + 8)
-                    cv2.rectangle(img, (x1, by1), (bx2, by1 + th + 6), (0, 140, 255), -1)
+                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+                    by1 = max(0, y1 - th - 5)
+                    bx2 = min(sw - 1, x1 + tw + 6)
+                    cv2.rectangle(img, (x1, by1), (bx2, by1 + th + 5), (0, 140, 255), -1)
                     cv2.putText(
                         img,
                         label,
-                        (x1 + 4, by1 + th + 2),
+                        (x1 + 3, by1 + th + 2),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
+                        0.48,
                         (255, 255, 255),
                         1,
                         cv2.LINE_AA,
                     )
 
-            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 74])
             return buf.tobytes() if ok else None
         except Exception:
             return None
@@ -658,16 +759,14 @@ class PipelineOrchestrator:
 
             translator = get_translator(req.translator.provider)
             is_cli = req.translator.provider.startswith("cli_")
-            cloud_parallel = (
-                (not is_cli)
-                and req.translator.requestDelaySec <= 0
-                and max(1, min(3, req.translator.parallelPages)) > 1
+            cli_unit = max(1, min(3, req.translator.batchPages)) if is_cli else 1
+            parallel_workers = (
+                max(1, min(3, req.translator.parallelPages))
+                if req.translator.requestDelaySec <= 0
+                else 1
             )
-            batch_size = (
-                max(1, min(3, req.translator.batchPages))
-                if is_cli
-                else (max(1, min(3, req.translator.parallelPages)) if cloud_parallel else 1)
-            )
+            use_parallel_wave = parallel_workers > 1
+            batch_size = cli_unit * parallel_workers if use_parallel_wave else cli_unit
             rolling_history: list[str] = []
             completed = 0
             failed_pages = 0
@@ -792,126 +891,166 @@ class PipelineOrchestrator:
                             prefetch_task = asyncio.create_task(_prefetch_chunk(next_chunk))
 
                         # 3. Context-aware English -> Burmese batch translation (with live retry updates)
-                        if cloud_parallel and len(chunk_pages) > 1:
-                            # Fast 2x/3x concurrent cloud API mode: translate each page in the wave in parallel
-                            # with its own numbered visual context image & isolated error handling
+                        if use_parallel_wave and len(chunk_pages) > cli_unit:
+                            # Fast 2x/3x parallel mode for BOTH Cloud APIs AND Local CLIs (agy/codex/claude):
+                            # Each worker runs in its own isolated scratch workspace / API call concurrently!
                             eff_glossary, eff_config = self._resolve_glossary_and_config(
                                 project, req.translator
                             )
                             rolling_snapshot = "\n".join(rolling_history[-5:])
+                            worker_groups = [
+                                chunk_pages[i : i + cli_unit]
+                                for i in range(0, len(chunk_pages), cli_unit)
+                            ]
                             page_names = ", ".join(p.filename for p in chunk_pages)
                             job.emit(
                                 {
                                     "type": "stage",
                                     "pageId": chunk_pages[0].id,
                                     "stage": "translate",
-                                    "message": f"Translating {len(chunk_pages)} pages in parallel ({page_names}) via {req.translator.provider}...",
+                                    "message": f"Translating {len(chunk_pages)} pages ({len(worker_groups)}× parallel: {page_names}) via {req.translator.provider}...",
                                 }
                             )
 
-                            async def _translate_one_cloud_page(
-                                c_page: PageRecord,
-                            ) -> tuple[PageRecord, Optional[str], Optional[Exception]]:
-                                c_regs = [
-                                    reg for pg, reg in items_to_translate if pg.id == c_page.id
+                            async def _translate_worker_group(
+                                group_pages: list[PageRecord],
+                            ) -> tuple[list[PageRecord], Optional[str], Optional[Exception]]:
+                                g_pairs = [
+                                    (pg, reg)
+                                    for pg, reg in items_to_translate
+                                    if any(gp.id == pg.id for gp in group_pages)
                                 ]
-                                if not c_regs:
-                                    return c_page, None, None
+                                if not g_pairs:
+                                    return group_pages, None, None
                                 try:
-                                    c_items = [
+                                    g_items = [
                                         TranslationItem(
                                             id=r.id,
                                             english=r.englishText,
                                             region_type=r.regionType,
                                         )
-                                        for r in c_regs
+                                        for _, r in g_pairs
                                     ]
-                                    c_context = self._build_chapter_context(
-                                        project, c_page, rolling_summary=rolling_snapshot
+                                    g_context = self._build_chapter_context(
+                                        project, group_pages[0], rolling_summary=rolling_snapshot
                                     )
-                                    c_kwargs: dict[str, Any] = {
-                                        "items": c_items,
+                                    g_kwargs: dict[str, Any] = {
+                                        "items": g_items,
                                         "config": eff_config,
                                         "tone": project.tone,
                                         "glossary": eff_glossary,
-                                        "context_summary": c_context,
+                                        "context_summary": g_context,
                                         "cancel_event": job.cancel_event,
-                                        "on_retry": lambda msg, pid=c_page.id: job.emit(
-                                            {
-                                                "type": "stage",
-                                                "pageId": pid,
-                                                "stage": "retry",
-                                                "message": msg,
-                                            }
-                                        ),
                                     }
-                                    if req.translator.provider in (
-                                        "gemini",
-                                        "openai",
-                                        "claude",
-                                        "openrouter",
-                                    ):
-                                        p_jpg = await asyncio.to_thread(
-                                            self._build_page_context_jpeg,
-                                            project.id,
-                                            c_page,
-                                            c_regs,
+                                    if not is_cli:
+                                        g_kwargs["on_retry"] = (
+                                            lambda msg, pid=group_pages[0].id: job.emit(
+                                                {
+                                                    "type": "stage",
+                                                    "pageId": pid,
+                                                    "stage": "retry",
+                                                    "message": msg,
+                                                }
+                                            )
                                         )
-                                        if p_jpg:
-                                            c_kwargs["page_image_jpeg"] = p_jpg
-                                    tr_list, summary_out = await translator.translate_batch(**c_kwargs)
+                                        g_regs_only = [r for _, r in g_pairs]
+                                        if (
+                                            len(group_pages) == 1
+                                            and req.translator.provider
+                                            in ("gemini", "openai", "claude", "openrouter")
+                                            and self._should_attach_page_image(
+                                                g_regs_only, eff_config.pageContextMode
+                                            )
+                                        ):
+                                            p_jpg = await asyncio.to_thread(
+                                                self._build_page_context_jpeg,
+                                                project.id,
+                                                group_pages[0],
+                                                g_regs_only,
+                                            )
+                                            if p_jpg:
+                                                g_kwargs["page_image_jpeg"] = p_jpg
+                                    elif req.translator.provider == "cli_agy":
+                                        staged_images: list[tuple[str, bytes]] = []
+                                        offset = 1
+                                        for p_idx, c_page in enumerate(group_pages, start=1):
+                                            c_regs = [
+                                                reg for pg, reg in g_pairs if pg.id == c_page.id
+                                            ]
+                                            if not c_regs:
+                                                continue
+                                            if self._should_attach_page_image(
+                                                c_regs, eff_config.pageContextMode
+                                            ):
+                                                p_jpg = await asyncio.to_thread(
+                                                    self._build_page_context_jpeg,
+                                                    project.id,
+                                                    c_page,
+                                                    c_regs,
+                                                    offset,
+                                                )
+                                                if p_jpg:
+                                                    staged_images.append((f"page_{p_idx}.jpg", p_jpg))
+                                            offset += len(c_regs)
+                                        if staged_images:
+                                            g_kwargs["page_images"] = staged_images
+
+                                    tr_list, summary_out = await translator.translate_batch(
+                                        **g_kwargs
+                                    )
                                     by_id_p = {t.id: t.burmese for t in tr_list}
-                                    for r in c_regs:
+                                    for _, r in g_pairs:
                                         if r.id in by_id_p and by_id_p[r.id]:
                                             r.burmeseText = by_id_p[r.id]
-                                    return c_page, summary_out, None
+                                    return group_pages, summary_out, None
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception as exc:
-                                    return c_page, None, exc
+                                    return group_pages, None, exc
 
                             wave_results = await asyncio.gather(
-                                *(_translate_one_cloud_page(p) for p in chunk_pages)
+                                *(_translate_worker_group(grp) for grp in worker_groups)
                             )
-                            for c_page, summary_out, err in wave_results:
+                            for group_pages, summary_out, err in wave_results:
                                 if err is not None:
-                                    c_page.status = "error"
-                                    c_page.error = str(err)
-                                    failed_pages += 1
-                                    completed += 1
-                                    project_store.save_project(project)
-                                    job.emit(
-                                        {
-                                            "type": "page_error",
-                                            "pageId": c_page.id,
-                                            "filename": c_page.filename,
-                                            "completed": completed,
-                                            "total": total,
-                                            "message": f"{c_page.filename} failed: {err}",
-                                        }
-                                    )
+                                    for c_page in group_pages:
+                                        c_page.status = "error"
+                                        c_page.error = str(err)
+                                        failed_pages += 1
+                                        completed += 1
+                                        project_store.save_project(project)
+                                        job.emit(
+                                            {
+                                                "type": "page_error",
+                                                "pageId": c_page.id,
+                                                "filename": c_page.filename,
+                                                "completed": completed,
+                                                "total": total,
+                                                "message": f"{c_page.filename} failed: {err}",
+                                            }
+                                        )
                                 else:
                                     if summary_out:
-                                        rolling_history.append(
-                                            f"[{c_page.filename}] {summary_out.strip()}"
-                                        )
+                                        lbl = ", ".join(p.filename for p in group_pages)
+                                        rolling_history.append(f"[{lbl}] {summary_out.strip()}")
                                         if len(rolling_history) > 5:
                                             rolling_history = rolling_history[-5:]
-                                    c_page.status = "review"
-                                    completed += 1
-                                    project_store.save_project(project)
-                                    job.emit(
-                                        {
-                                            "type": "page_done",
-                                            "pageId": c_page.id,
-                                            "filename": c_page.filename,
-                                            "completed": completed,
-                                            "total": total,
-                                            "regionCount": len(
-                                                [r for r in c_page.regions if not r.deleted]
-                                            ),
-                                        }
-                                    )
+                                    for c_page in group_pages:
+                                        c_page.status = "review"
+                                        completed += 1
+                                        project_store.save_project(project)
+                                        job.emit(
+                                            {
+                                                "type": "page_done",
+                                                "pageId": c_page.id,
+                                                "filename": c_page.filename,
+                                                "completed": completed,
+                                                "total": total,
+                                                "regionCount": len(
+                                                    [r for r in c_page.regions if not r.deleted]
+                                                ),
+                                            }
+                                        )
                             continue
 
                         if items_to_translate:
@@ -957,17 +1096,20 @@ class PipelineOrchestrator:
                                         "message": msg,
                                     }
                                 )
-                                if len(chunk_pages) == 1 and req.translator.provider in (
-                                    "gemini",
-                                    "openai",
-                                    "claude",
-                                    "openrouter",
+                                seq_regs = [reg for _, reg in items_to_translate]
+                                if (
+                                    len(chunk_pages) == 1
+                                    and req.translator.provider
+                                    in ("gemini", "openai", "claude", "openrouter")
+                                    and self._should_attach_page_image(
+                                        seq_regs, eff_config.pageContextMode
+                                    )
                                 ):
                                     page_jpg = await asyncio.to_thread(
                                         self._build_page_context_jpeg,
                                         project.id,
                                         chunk_pages[0],
-                                        [reg for _, reg in items_to_translate],
+                                        seq_regs,
                                     )
                                     if page_jpg:
                                         kwargs["page_image_jpeg"] = page_jpg
@@ -980,15 +1122,18 @@ class PipelineOrchestrator:
                                     c_regs = [reg for pg, reg in items_to_translate if pg.id == c_page.id]
                                     if not c_regs:
                                         continue
-                                    p_jpg = await asyncio.to_thread(
-                                        self._build_page_context_jpeg,
-                                        project.id,
-                                        c_page,
-                                        c_regs,
-                                        offset,
-                                    )
-                                    if p_jpg:
-                                        staged_images.append((f"page_{p_idx}.jpg", p_jpg))
+                                    if self._should_attach_page_image(
+                                        c_regs, eff_config.pageContextMode
+                                    ):
+                                        p_jpg = await asyncio.to_thread(
+                                            self._build_page_context_jpeg,
+                                            project.id,
+                                            c_page,
+                                            c_regs,
+                                            offset,
+                                        )
+                                        if p_jpg:
+                                            staged_images.append((f"page_{p_idx}.jpg", p_jpg))
                                     offset += len(c_regs)
                                 if staged_images:
                                     kwargs["page_images"] = staged_images
@@ -1236,6 +1381,7 @@ class PipelineOrchestrator:
 
         cleaned = self._inpainter.inpaint_region(base_bgr, box, mask=new_mask, mode=mode)
         cv2.imwrite(str(cleaned_path), cleaned, FAST_PNG_PARAMS)
+        self._store_cleaned_pixels(project_id, page_id, orig_bgr, orig_path, cleaned, cleaned_path)
         page.cleanedFile = cleaned_rel
 
         if target_reg is not None:
@@ -1305,6 +1451,7 @@ class PipelineOrchestrator:
                 # Also restore inside current box if user moved it slightly
                 if region.cleanedBox is not None:
                     restore_region_from_original(orig_path, cleaned_path, region.box, None)
+                self._invalidate_pixel_cache(project_id, page_id)
                 project_store.invalidate_previews(project_id, page.cleanedFile)
 
         region.cleanedBox = None
@@ -1332,17 +1479,7 @@ class PipelineOrchestrator:
         cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
         cleaned_path = pdir / cleaned_rel
 
-        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
-        if orig_bgr is None:
-            raise RuntimeError("Failed to load original page image")
-
-        base_bgr = (
-            cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
-            if cleaned_path.exists()
-            else orig_bgr.copy()
-        )
-        if base_bgr is None:
-            base_bgr = orig_bgr.copy()
+        orig_bgr, base_bgr = self._load_page_pixels(project_id, page_id, orig_path, cleaned_path)
 
         self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
 
@@ -1357,6 +1494,9 @@ class PipelineOrchestrator:
             inpainter=self._inpainter,
         )
         cv2.imwrite(str(cleaned_path), updated_bgr, FAST_PNG_PARAMS)
+        self._store_cleaned_pixels(
+            project_id, page_id, orig_bgr, orig_path, updated_bgr, cleaned_path
+        )
         page.cleanedFile = cleaned_rel
         project_store.save_project(project)
         project_store.invalidate_previews(project_id, cleaned_rel)
@@ -1388,6 +1528,7 @@ class PipelineOrchestrator:
 
         prev_bytes = undo_stack.pop()
         cleaned_path.write_bytes(prev_bytes)
+        self._invalidate_pixel_cache(project_id, page_id)
         page.cleanedFile = cleaned_rel
         project_store.save_project(project)
         project_store.invalidate_previews(project_id, cleaned_rel)
@@ -1419,6 +1560,7 @@ class PipelineOrchestrator:
 
         next_bytes = redo_stack.pop()
         cleaned_path.write_bytes(next_bytes)
+        self._invalidate_pixel_cache(project_id, page_id)
         page.cleanedFile = cleaned_rel
         project_store.save_project(project)
         project_store.invalidate_previews(project_id, cleaned_rel)

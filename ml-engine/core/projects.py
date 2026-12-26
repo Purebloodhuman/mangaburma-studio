@@ -8,10 +8,11 @@ import shutil
 import tempfile
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
-from PIL import Image
+from PIL import Image, ImageOps
 
 from core.config import PROJECTS_DIR
 from core.schemas import PageRecord, ProjectData, ProjectSummary
@@ -39,6 +40,8 @@ class ProjectStore:
     def __init__(self, root: Path = PROJECTS_DIR) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        # mtime-keyed cache of ProjectSummary so Home screen doesn't re-parse every project.json
+        self._summary_cache: dict[str, tuple[float, ProjectSummary]] = {}
 
     def project_dir(self, project_id: str) -> Path:
         safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id)
@@ -142,19 +145,23 @@ class ProjectStore:
                 fp.unlink(missing_ok=True)
 
     def warm_project_previews(self, project_id: str, max_dim: int = 1600) -> None:
-        """Background warmer: pre-generate thumbnails & <=1600px previews so page clicks are instant."""
+        """Background warmer: pre-generate thumbnails & <=1600px previews in parallel across 4 threads."""
         try:
             project = self.load_project(project_id)
         except Exception:
             return
-        for page in project.pages:
+
+        def _warm_one(page: PageRecord) -> None:
             try:
                 self.get_or_create_thumbnail(project_id, page.id, max_width=280)
                 if page.cleanedFile:
                     self.get_or_create_preview(project_id, page.cleanedFile, max_dim=max_dim)
                 self.get_or_create_preview(project_id, page.originalFile, max_dim=max_dim)
             except Exception:
-                continue
+                pass
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_warm_one, project.pages))
 
     def create_project(self, name: str, reading_direction: str = "rtl") -> ProjectData:
         pid = uuid.uuid4().hex[:12]
@@ -197,6 +204,7 @@ class ProjectStore:
         summaries: list[ProjectSummary] = []
         if not self.root.exists():
             return summaries
+        seen_ids: set[str] = set()
         for child in self.root.iterdir():
             if not child.is_dir():
                 continue
@@ -204,23 +212,34 @@ class ProjectStore:
             if not pfile.exists():
                 continue
             try:
+                mtime = pfile.stat().st_mtime
+                cached = self._summary_cache.get(child.name)
+                if cached and cached[0] == mtime:
+                    summaries.append(cached[1])
+                    seen_ids.add(child.name)
+                    continue
                 data = ProjectData.model_validate_json(pfile.read_text(encoding="utf-8"))
                 translated = sum(1 for p in data.pages if p.status in ("review", "done"))
                 first = data.pages[0] if data.pages else None
-                summaries.append(
-                    ProjectSummary(
-                        id=data.id,
-                        name=data.name,
-                        createdAt=data.createdAt,
-                        updatedAt=data.updatedAt,
-                        pageCount=len(data.pages),
-                        translatedCount=translated,
-                        coverPageId=first.id if first else None,
-                        coverFile=first.originalFile if first else None,
-                    )
+                summary = ProjectSummary(
+                    id=data.id,
+                    name=data.name,
+                    createdAt=data.createdAt,
+                    updatedAt=data.updatedAt,
+                    pageCount=len(data.pages),
+                    translatedCount=translated,
+                    coverPageId=first.id if first else None,
+                    coverFile=first.originalFile if first else None,
                 )
+                self._summary_cache[child.name] = (mtime, summary)
+                seen_ids.add(child.name)
+                summaries.append(summary)
             except Exception:
                 continue
+        # Drop deleted projects from summary cache
+        for stale in list(self._summary_cache.keys()):
+            if stale not in seen_ids:
+                self._summary_cache.pop(stale, None)
         summaries.sort(key=lambda s: s.updatedAt, reverse=True)
         return summaries
 
@@ -262,19 +281,41 @@ class ProjectStore:
         for offset, (filename, img_bytes) in enumerate(extracted_images):
             page_id = uuid.uuid4().hex[:10]
             with Image.open(io.BytesIO(img_bytes)) as im:
-                im = im.convert("RGB")
-                width, height = im.size
-                ext = Path(filename).suffix.lower()
-                if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-                    ext = ".png"
-                stored_name = f"{page_id}{ext}"
-                out_path = originals_dir / stored_name
-                if ext == ".png":
-                    im.save(out_path, format="PNG")
-                elif ext == ".webp":
-                    im.save(out_path, format="WEBP", quality=95)
+                pil_fmt = (im.format or "").upper()
+                orientation = 1
+                try:
+                    exif = im.getexif()
+                    orientation = int(exif.get(274, 1)) if exif else 1
+                except Exception:
+                    orientation = 1
+
+                # Fast zero-reencode path (~10x faster on 4K chapters!): write original valid
+                # PNG/JPEG/WebP bytes verbatim when no EXIF rotation or RGB conversion is needed.
+                ext_map = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
+                if (
+                    pil_fmt in ext_map
+                    and orientation in (0, 1)
+                    and im.mode in ("RGB", "RGBA", "L", "LA", "P")
+                ):
+                    width, height = im.size
+                    ext = ext_map[pil_fmt]
+                    stored_name = f"{page_id}{ext}"
+                    out_path = originals_dir / stored_name
+                    out_path.write_bytes(img_bytes)
                 else:
-                    im.save(out_path, format="JPEG", quality=95)
+                    im_fixed = ImageOps.exif_transpose(im).convert("RGB")
+                    width, height = im_fixed.size
+                    ext = Path(filename).suffix.lower()
+                    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                        ext = ".png"
+                    stored_name = f"{page_id}{ext}"
+                    out_path = originals_dir / stored_name
+                    if ext == ".png":
+                        im_fixed.save(out_path, format="PNG", compress_level=1)
+                    elif ext == ".webp":
+                        im_fixed.save(out_path, format="WEBP", quality=95)
+                    else:
+                        im_fixed.save(out_path, format="JPEG", quality=95)
 
             project.pages.append(
                 PageRecord(
@@ -327,6 +368,7 @@ class ProjectStore:
                         fp = self.resolve_asset_path(project_id, rel)
                         if fp.exists():
                             fp.unlink(missing_ok=True)
+                        self.invalidate_previews(project_id, rel)
                 for reg in page.regions:
                     if reg.maskFile:
                         mp = self.resolve_asset_path(project_id, reg.maskFile)

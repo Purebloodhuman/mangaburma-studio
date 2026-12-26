@@ -141,6 +141,12 @@ export const InteractiveCanvas: React.FC = () => {
   zoomRef.current = zoom;
   const panRef = useRef({ x: 0, y: 0 });
   panRef.current = pan;
+  const viewportRafRef = useRef<number>(0);
+  const pendingViewportRef = useRef<{ zoom?: number; pan?: { x: number; y: number } } | null>(null);
+  const boxDragRafRef = useRef<number>(0);
+  const pendingBoxDragRef = useRef<{ pageId: string; regionId: string; box: BoundingBox } | null>(
+    null
+  );
   const hasCustomZoomRef = useRef(false);
   const lastProjectIdRef = useRef<string | null>(null);
   const [spaceDown, setSpaceDown] = useState(false);
@@ -220,6 +226,34 @@ export const InteractiveCanvas: React.FC = () => {
   const bufferW = page ? Math.max(1, Math.round(page.width * previewScale)) : 1;
   const bufferH = page ? Math.max(1, Math.round(page.height * previewScale)) : 1;
 
+  const scheduleViewportUpdate = useCallback(
+    (nextZoom?: number, nextPan?: { x: number; y: number }) => {
+      if (nextZoom !== undefined) zoomRef.current = nextZoom;
+      if (nextPan !== undefined) panRef.current = nextPan;
+      pendingViewportRef.current = {
+        zoom: nextZoom ?? pendingViewportRef.current?.zoom,
+        pan: nextPan ?? pendingViewportRef.current?.pan,
+      };
+      if (viewportRafRef.current) return;
+      viewportRafRef.current = requestAnimationFrame(() => {
+        viewportRafRef.current = 0;
+        const pending = pendingViewportRef.current;
+        pendingViewportRef.current = null;
+        if (!pending) return;
+        if (pending.zoom !== undefined) setZoom(pending.zoom);
+        if (pending.pan !== undefined) setPan(pending.pan);
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (viewportRafRef.current) cancelAnimationFrame(viewportRafRef.current);
+      if (boxDragRafRef.current) cancelAnimationFrame(boxDragRafRef.current);
+    };
+  }, []);
+
   const applyZoom = useCallback(
     (nextZoomRaw: number, anchorClientX?: number, anchorClientY?: number) => {
       const oldZoom = zoomRef.current;
@@ -228,6 +262,7 @@ export const InteractiveCanvas: React.FC = () => {
       hasCustomZoomRef.current = true;
       setIsFocusing(false);
 
+      let nextPan: { x: number; y: number } | undefined;
       if (
         anchorClientX !== undefined &&
         anchorClientY !== undefined &&
@@ -238,14 +273,14 @@ export const InteractiveCanvas: React.FC = () => {
         const dy = anchorClientY - (rect.top + rect.height / 2);
         const ratio = nextZoom / oldZoom;
         const curPan = panRef.current;
-        setPan({
+        nextPan = {
           x: dx - (dx - curPan.x) * ratio,
           y: dy - (dy - curPan.y) * ratio,
-        });
+        };
       }
-      setZoom(nextZoom);
+      scheduleViewportUpdate(nextZoom, nextPan);
     },
-    []
+    [scheduleViewportUpdate]
   );
 
   const fitToScreen = useCallback(() => {
@@ -342,6 +377,8 @@ export const InteractiveCanvas: React.FC = () => {
     if (lastProjectIdRef.current !== curProjId) {
       lastProjectIdRef.current = curProjId;
       hasCustomZoomRef.current = false;
+      // Release previous chapter's decoded preview bitmaps so RAM stays lean across chapters
+      decodedImageCache.clear();
     }
 
     const pg = st.project?.pages.find((p) => p.id === st.activePageId);
@@ -1057,7 +1094,8 @@ export const InteractiveCanvas: React.FC = () => {
       if (insideCanvas) {
         e.preventDefault();
         setIsFocusing(false);
-        setPan((p) => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
+        const curPan = panRef.current;
+        scheduleViewportUpdate(undefined, { x: curPan.x - e.deltaX, y: curPan.y - e.deltaY });
       }
     };
 
@@ -1180,33 +1218,38 @@ export const InteractiveCanvas: React.FC = () => {
 
     if (!drag || !page) return;
     if (drag.kind === "pan") {
-      setPan({
+      scheduleViewportUpdate(undefined, {
         x: drag.origPanX + (e.clientX - drag.startX),
         y: drag.origPanY + (e.clientY - drag.startY),
       });
       return;
     }
     if (drag.kind === "move") {
-      const dx = (e.clientX - drag.startX) / zoom;
-      const dy = (e.clientY - drag.startY) / zoom;
-      updateRegion(
-        page.id,
-        drag.regionId,
-        {
-          box: {
-            x: Math.max(0, Math.min(page.width - drag.origBox.w, drag.origBox.x + dx)),
-            y: Math.max(0, Math.min(page.height - drag.origBox.h, drag.origBox.y + dy)),
-            w: drag.origBox.w,
-            h: drag.origBox.h,
-          },
+      const dx = (e.clientX - drag.startX) / zoomRef.current;
+      const dy = (e.clientY - drag.startY) / zoomRef.current;
+      pendingBoxDragRef.current = {
+        pageId: page.id,
+        regionId: drag.regionId,
+        box: {
+          x: Math.max(0, Math.min(page.width - drag.origBox.w, drag.origBox.x + dx)),
+          y: Math.max(0, Math.min(page.height - drag.origBox.h, drag.origBox.y + dy)),
+          w: drag.origBox.w,
+          h: drag.origBox.h,
         },
-        false
-      );
+      };
+      if (!boxDragRafRef.current) {
+        boxDragRafRef.current = requestAnimationFrame(() => {
+          boxDragRafRef.current = 0;
+          const p = pendingBoxDragRef.current;
+          pendingBoxDragRef.current = null;
+          if (p) updateRegion(p.pageId, p.regionId, { box: p.box }, false);
+        });
+      }
       return;
     }
     if (drag.kind === "resize") {
-      const dx = (e.clientX - drag.startX) / zoom;
-      const dy = (e.clientY - drag.startY) / zoom;
+      const dx = (e.clientX - drag.startX) / zoomRef.current;
+      const dy = (e.clientY - drag.startY) / zoomRef.current;
       const b = { ...drag.origBox };
       const minSize = 28;
       if (drag.handle.includes("e")) b.w = Math.max(minSize, drag.origBox.w + dx);
@@ -1221,7 +1264,15 @@ export const InteractiveCanvas: React.FC = () => {
         b.y = drag.origBox.y + (drag.origBox.h - nh);
         b.h = nh;
       }
-      updateRegion(page.id, drag.regionId, { box: b }, false);
+      pendingBoxDragRef.current = { pageId: page.id, regionId: drag.regionId, box: b };
+      if (!boxDragRafRef.current) {
+        boxDragRafRef.current = requestAnimationFrame(() => {
+          boxDragRafRef.current = 0;
+          const p = pendingBoxDragRef.current;
+          pendingBoxDragRef.current = null;
+          if (p) updateRegion(p.pageId, p.regionId, { box: p.box }, false);
+        });
+      }
       return;
     }
     if (drag.kind === "draw" || drag.kind === "clean_rect") {
@@ -1307,9 +1358,19 @@ export const InteractiveCanvas: React.FC = () => {
         });
       }
     } else if (drag.kind === "move" || drag.kind === "resize") {
-      const latest = page.regions.find((r) => r.id === drag.regionId);
-      if (latest) {
-        updateRegion(page.id, drag.regionId, { box: { ...latest.box } }, true);
+      if (boxDragRafRef.current) {
+        cancelAnimationFrame(boxDragRafRef.current);
+        boxDragRafRef.current = 0;
+      }
+      const pending = pendingBoxDragRef.current;
+      pendingBoxDragRef.current = null;
+      if (pending && pending.regionId === drag.regionId) {
+        updateRegion(pending.pageId, pending.regionId, { box: pending.box }, true);
+      } else {
+        const latest = page.regions.find((r) => r.id === drag.regionId);
+        if (latest) {
+          updateRegion(page.id, drag.regionId, { box: { ...latest.box } }, true);
+        }
       }
     }
     setDrag(null);

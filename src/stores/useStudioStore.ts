@@ -25,7 +25,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
-export const APP_VERSION = "0.1.3";
+export const APP_VERSION = "0.1.4";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -59,6 +59,7 @@ interface SavedProviderPrefs {
   visionModel: string;
   batchPages: number;
   parallelPages: number;
+  pageContextMode: "auto" | "always" | "off";
   forceCpu: boolean;
   detectionScope: DetectionScope;
   keepNamesInEnglish: boolean;
@@ -97,6 +98,7 @@ const DEFAULT_PREFS: SavedProviderPrefs = {
   visionModel: "",
   batchPages: 1,
   parallelPages: 1,
+  pageContextMode: "auto",
   forceCpu: false,
   detectionScope: "bubbles_and_margins",
   keepNamesInEnglish: false,
@@ -1006,6 +1008,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       visionApiKey,
       batchPages: prefs.batchPages,
       parallelPages: prefs.parallelPages ?? 1,
+      pageContextMode: prefs.pageContextMode || "auto",
       forceCpu: prefs.forceCpu,
       detectionScope: prefs.detectionScope || "bubbles_and_margins",
       keepNamesInEnglish: Boolean(get().project?.keepNamesInEnglish ?? prefs.keepNamesInEnglish),
