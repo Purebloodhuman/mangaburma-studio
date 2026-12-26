@@ -25,7 +25,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
-export const APP_VERSION = "0.1.4";
+export const APP_VERSION = "0.1.5";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -220,7 +220,7 @@ interface StudioState {
   setSettingsOpen: (open: boolean, tab?: "providers" | "models" | "general") => void;
   setExportOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
-  checkForUpdates: () => Promise<void>;
+  checkForUpdates: () => Promise<"available" | "up_to_date" | "error">;
   showToast: (text: string, type?: "info" | "success" | "error") => void;
 
   // Project mutations (with undo + debounced autosave)
@@ -229,6 +229,12 @@ interface StudioState {
   undo: () => void;
   redo: () => void;
   updateRegion: (pageId: string, regionId: string, patch: Partial<TextRegion>, recordUndo?: boolean) => void;
+  commitRegionBoxDrag: (
+    pageId: string,
+    regionId: string,
+    origBox: BoundingBox,
+    finalBox: BoundingBox
+  ) => void;
   updateRegionStyle: (pageId: string, regionId: string, patch: Partial<TextStyle>) => void;
   applyStyleToPage: (pageId: string, patch: Partial<TextStyle>) => void;
   applyStyleToChapter: (patch: Partial<TextStyle>) => void;
@@ -399,6 +405,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   openProject: async (projectId) => {
+    const prev = get().project;
+    if (saveTimer && prev) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      await engineApi.saveProject(prev).catch(() => {});
+    }
     const project = await engineApi.getProject(projectId);
     set({
       project,
@@ -411,6 +423,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   closeProject: () => {
+    const prev = get().project;
+    if (saveTimer && prev) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      void engineApi.saveProject(prev).catch(() => {});
+    }
     set({
       project: null,
       activePageId: null,
@@ -460,15 +478,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const resp = await fetch(GITHUB_LATEST_RELEASE_URL, {
         headers: { Accept: "application/vnd.github+json" },
       });
-      if (!resp.ok) return;
+      if (!resp.ok) return "error";
       const data = (await resp.json()) as { tag_name?: string; html_url?: string };
       const latestTag = (data.tag_name || "").trim();
       const releaseUrl = (data.html_url || "").trim();
       if (latestTag && releaseUrl && compareSemver(latestTag, APP_VERSION) > 0) {
         set({ updateInfo: { version: latestTag.replace(/^v/i, ""), url: releaseUrl } });
+        return "available";
       }
+      set({ updateInfo: null });
+      return "up_to_date";
     } catch {
-      // Offline or rate-limited — fail silently
+      // Offline or rate-limited
+      return "error";
     }
   },
 
@@ -575,6 +597,50 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       project: nextProject,
       past: prevSnapshot ? [...s.past.slice(-39), prevSnapshot] : s.past,
       future: recordUndo ? [] : s.future,
+    }));
+
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      const latest = get().project;
+      if (latest) {
+        void engineApi.saveProject(latest).catch(() => {});
+      }
+    }, 550);
+  },
+
+  commitRegionBoxDrag: (pageId, regionId, origBox, finalBox) => {
+    const moved =
+      Math.abs(finalBox.x - origBox.x) > 0.01 ||
+      Math.abs(finalBox.y - origBox.y) > 0.01 ||
+      Math.abs(finalBox.w - origBox.w) > 0.01 ||
+      Math.abs(finalBox.h - origBox.h) > 0.01;
+    if (!moved) return;
+
+    const current = get().project;
+    if (!current) return;
+    const pageIdx = current.pages.findIndex((p) => p.id === pageId);
+    if (pageIdx === -1) return;
+    const page = current.pages[pageIdx];
+    const regIdx = page.regions.findIndex((r) => r.id === regionId);
+    if (regIdx === -1) return;
+
+    // Snapshot the PRE-drag box into `past` so Ctrl+Z returns the box to origBox
+    const prevSnapshot = cloneProject(current);
+    prevSnapshot.pages[pageIdx].regions[regIdx].box = { ...origBox };
+
+    const nextRegion = { ...page.regions[regIdx], box: { ...finalBox } };
+    const nextRegions = page.regions.slice();
+    nextRegions[regIdx] = nextRegion;
+    const nextPage = { ...page, regions: nextRegions };
+    const nextPages = current.pages.slice();
+    nextPages[pageIdx] = nextPage;
+    const nextProject: ProjectData = { ...current, pages: nextPages };
+
+    lastUndoCoalesceKey = null;
+    set((s) => ({
+      project: nextProject,
+      past: [...s.past.slice(-39), prevSnapshot],
+      future: [],
     }));
 
     if (saveTimer) clearTimeout(saveTimer);
@@ -704,7 +770,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const idx = p.regions.findIndex((r) => r.id === regionId);
       if (idx === -1) return;
       const target = p.regions[idx];
+      const wasCleaned = Boolean(target.cleanedBox);
       target.box = firstBox;
+      target.cleanedBox = wasCleaned ? { ...firstBox } : null;
+      target.maskFile = null;
       target.englishText = eng1;
       target.burmeseText = bur1;
 
@@ -712,7 +781,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         ...JSON.parse(JSON.stringify(target)),
         id: newId,
         box: secondBox,
-        cleanedBox: null,
+        cleanedBox: wasCleaned ? { ...secondBox } : null,
         maskFile: null,
         englishText: eng2,
         burmeseText: bur2,
@@ -752,6 +821,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const second = p.regions.find((r) => r.id === secondaryId);
       if (!first || !second) return;
       first.box = unionBox;
+      const cleanedBoxes = [first.cleanedBox, second.cleanedBox].filter(
+        (b): b is BoundingBox => Boolean(b)
+      );
+      if (cleanedBoxes.length > 0) {
+        const cMinX = Math.min(...cleanedBoxes.map((b) => b.x));
+        const cMinY = Math.min(...cleanedBoxes.map((b) => b.y));
+        const cMaxX = Math.max(...cleanedBoxes.map((b) => b.x + b.w));
+        const cMaxY = Math.max(...cleanedBoxes.map((b) => b.y + b.h));
+        first.cleanedBox = { x: cMinX, y: cMinY, w: cMaxX - cMinX, h: cMaxY - cMinY };
+      } else {
+        first.cleanedBox = null;
+      }
+      first.maskFile = null;
       first.englishText = joinText(first.englishText, second.englishText, " ");
       first.burmeseText = joinText(first.burmeseText, second.burmeseText, " ");
       second.deleted = true;
@@ -768,9 +850,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const reg = page?.regions.find((r) => r.id === regionId);
     if (!reg) return;
 
-    // If the page has a cleaned layer, ask backend to restore original pixels under this box
+    // If the page has a cleaned layer, flush pending edits first so backend doesn't overwrite them
     if (page?.cleanedFile) {
       try {
+        if (saveTimer) {
+          clearTimeout(saveTimer);
+          saveTimer = null;
+          await engineApi.saveProject(proj);
+        }
         const updated = await engineApi.restoreRegion(proj.id, pageId, regionId);
         set({
           project: updated,
@@ -1066,8 +1153,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               },
             }));
           } else if (type === "page_done") {
-            const refreshed = await engineApi.getProject(project.id);
-            get().setProjectFromServer(refreshed, true);
+            if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id);
+              if (get().project?.id === project.id) {
+                get().setProjectFromServer(refreshed, true);
+              }
+            }
             set((s) => ({
               job: {
                 ...s.job,
@@ -1079,8 +1170,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               },
             }));
           } else if (type === "page_error") {
-            const refreshed = await engineApi.getProject(project.id).catch(() => null);
-            if (refreshed) get().setProjectFromServer(refreshed, true);
+            if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id).catch(() => null);
+              if (refreshed && get().project?.id === project.id) {
+                get().setProjectFromServer(refreshed, true);
+              }
+            }
             set((s) => ({
               job: {
                 ...s.job,
@@ -1092,8 +1187,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().showToast(String(ev.message || "A page failed to translate."), "error");
           } else if (type === "complete") {
             es.close();
-            const refreshed = await engineApi.getProject(project.id);
-            get().setProjectFromServer(refreshed, true);
+            if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id);
+              if (get().project?.id === project.id) {
+                get().setProjectFromServer(refreshed, true);
+              }
+            }
             set({
               job: {
                 active: false,
@@ -1108,6 +1207,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().showToast(String(ev.message || "Translation complete!"), "success");
           } else if (type === "cancelled") {
             es.close();
+            if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id).catch(() => null);
+              if (refreshed && get().project?.id === project.id) {
+                get().setProjectFromServer(refreshed, true);
+              }
+            }
             set((s) => ({
               job: { ...s.job, active: false, jobId: null, message: "Cancelled." },
             }));
@@ -1119,8 +1224,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               job: { ...s.job, active: false, jobId: null, error: errText, message: errText },
             }));
             get().showToast(errText, "error");
-            const refreshed = await engineApi.getProject(project.id).catch(() => null);
-            if (refreshed) get().setProjectFromServer(refreshed, true);
+            if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id).catch(() => null);
+              if (refreshed && get().project?.id === project.id) {
+                get().setProjectFromServer(refreshed, true);
+              }
+            }
           }
         },
         () => {

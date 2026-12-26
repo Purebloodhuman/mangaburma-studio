@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -78,9 +79,10 @@ class AgyCLITranslator(BaseTranslator):
             )
 
             # `agy -p` ignores piped stdin when a prompt argument is given.
-            # Pass the full prompt directly to `-p` for fast 1-turn execution (or stage
-            # into scratch/prompt.txt if unusually huge so Windows argv limit is never hit).
-            if len(full_prompt) <= 22000:
+            # On Windows `.cmd`/`.bat` shims, `cmd.exe` has an 8,191-char limit and interprets
+            # newlines/metacharacters (`%`, `&`), so always stage into scratch/prompt.txt for shims.
+            is_win_shim = os.name == "nt" and binary.lower().endswith((".cmd", ".bat"))
+            if not is_win_shim and len(full_prompt) <= 22000:
                 prompt_arg = full_prompt
             else:
                 prompt_file = scratch / "prompt.txt"

@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 
 @dataclass
@@ -114,7 +116,10 @@ def _kill_pid_tree(pid: int) -> None:
                 timeout=5,
             )
         else:
-            os.kill(pid, 9)
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except Exception:
+                os.kill(pid, signal.SIGKILL)
     except Exception:
         pass
 
@@ -149,22 +154,52 @@ async def run_cli_isolated(
     else:
         cmd_exec = [binary, *args]
 
+    if cancel_event is not None and cancel_event.is_set():
+        if owns_scratch:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        raise asyncio.CancelledError("CLI translation cancelled by user")
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
 
-    proc_holder: dict[str, Optional[subprocess.Popen[bytes]]] = {"proc": None}
+    proc_lock = threading.Lock()
+    proc_holder: dict[str, Any] = {"proc": None, "cancelled": False}
+
+    def _abort_proc() -> None:
+        with proc_lock:
+            proc_holder["cancelled"] = True
+            proc = proc_holder["proc"]
+        if proc is not None and proc.poll() is None:
+            _kill_pid_tree(proc.pid)
 
     def _spawn_and_communicate() -> CLIRunResult:
-        proc = subprocess.Popen(
-            cmd_exec,
-            cwd=str(work_dir),
-            env=env,
-            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creationflags,
-        )
-        proc_holder["proc"] = proc
+        with proc_lock:
+            if proc_holder["cancelled"]:
+                return CLIRunResult(returncode=-1, stdout="", stderr="Cancelled before spawn")
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(work_dir),
+            "env": env,
+            "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "creationflags": creationflags,
+        }
+        if sys.platform != "win32":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd_exec, **popen_kwargs)
+        should_kill = False
+        with proc_lock:
+            if proc_holder["cancelled"]:
+                should_kill = True
+            else:
+                proc_holder["proc"] = proc
+        if should_kill:
+            _kill_pid_tree(proc.pid)
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            return CLIRunResult(returncode=-1, stdout="", stderr="Cancelled during spawn")
         stdout_b, stderr_b = proc.communicate(input=stdin_bytes)
         return CLIRunResult(
             returncode=int(proc.returncode or 0),
@@ -172,6 +207,7 @@ async def run_cli_isolated(
             stderr=(stderr_b or b"").decode("utf-8", errors="replace"),
         )
 
+    comm_task: Optional[asyncio.Task[CLIRunResult]] = None
     try:
         comm_task = asyncio.create_task(asyncio.to_thread(_spawn_and_communicate))
         if cancel_event is not None:
@@ -184,24 +220,24 @@ async def run_cli_isolated(
             for p in pending:
                 p.cancel()
             if cancel_task in done and comm_task not in done:
-                proc = proc_holder["proc"]
-                if proc and proc.poll() is None:
-                    _kill_pid_tree(proc.pid)
+                _abort_proc()
                 raise asyncio.CancelledError("CLI translation cancelled by user")
             if not done:
-                proc = proc_holder["proc"]
-                if proc and proc.poll() is None:
-                    _kill_pid_tree(proc.pid)
+                _abort_proc()
                 raise TimeoutError(f"CLI command timed out after {int(timeout_sec)}s")
             return comm_task.result()
         else:
             try:
                 return await asyncio.wait_for(comm_task, timeout=timeout_sec)
             except asyncio.TimeoutError:
-                proc = proc_holder["proc"]
-                if proc and proc.poll() is None:
-                    _kill_pid_tree(proc.pid)
+                _abort_proc()
                 raise TimeoutError(f"CLI command timed out after {int(timeout_sec)}s")
     finally:
+        if comm_task is not None and not comm_task.done():
+            _abort_proc()
+            try:
+                await asyncio.wait_for(asyncio.shield(comm_task), timeout=3.0)
+            except Exception:
+                pass
         if owns_scratch:
             shutil.rmtree(work_dir, ignore_errors=True)

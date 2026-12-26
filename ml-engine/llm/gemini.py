@@ -8,6 +8,7 @@ import httpx
 from core.interfaces import BaseTranslator, TranslatedItem, TranslationItem
 from core.schemas import GlossaryEntry, TranslationTone, TranslatorConfig
 from llm.base import (
+    _extract_json_object,
     build_manga_system_prompt,
     build_translation_user_prompt,
     find_translation_quality_issues,
@@ -264,9 +265,9 @@ class GeminiTranslator(BaseTranslator):
                 raise RuntimeError(f"Gemini Vision error ({resp.status_code}): {resp.text[:280]}")
             data = resp.json()
         raw_text = self._extract_text(data)
-        import json
-
-        parsed = json.loads(raw_text)
+        parsed = _extract_json_object(raw_text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Gemini Vision did not return a JSON object")
         return str(parsed.get("english", "")).strip(), normalize_myanmar_unicode(
             str(parsed.get("burmese", ""))
         )

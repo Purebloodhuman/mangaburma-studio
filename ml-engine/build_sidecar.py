@@ -140,7 +140,7 @@ def main() -> None:
         raise FileNotFoundError(f"Expected PyInstaller output at {built_dir}")
 
     out_resources.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(built_dir, target_bin_dir)
+    shutil.copytree(built_dir, target_bin_dir, symlinks=True)
     print(f"[build_sidecar] Sidecar ready at {target_bin_dir}")
 
 

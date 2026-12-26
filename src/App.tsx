@@ -74,6 +74,8 @@ export const App: React.FC = () => {
         }
       }
 
+      if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) redo();

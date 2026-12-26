@@ -59,7 +59,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.4", lifespan=_lifespan)
+app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.5", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -147,7 +147,7 @@ async def cancel_model_download(model_id: str):
 
 @app.delete("/api/models/{model_id}")
 async def delete_model(model_id: str):
-    return {"deleted": model_manager.delete_model(model_id)}
+    return {"deleted": await model_manager.delete_model(model_id)}
 
 
 # ---------------------------------------------------------------------------
@@ -340,31 +340,14 @@ async def get_project_file(
 @app.post("/api/projects/{project_id}/pages/{page_id}/restore-region/{region_id}")
 async def restore_region_pixels(project_id: str, page_id: str, region_id: str):
     try:
-        project = project_store.load_project(project_id)
+        saved = await asyncio.to_thread(
+            get_orchestrator().restore_and_delete_region,
+            project_id,
+            page_id,
+            region_id,
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    page = next((p for p in project.pages if p.id == page_id), None)
-    if not page:
-        raise HTTPException(status_code=404, detail="Page not found")
-    region = next((r for r in page.regions if r.id == region_id), None)
-    if not region:
-        raise HTTPException(status_code=404, detail="Region not found")
-
-    if page.cleanedFile:
-        from pipeline.inpainter import restore_region_from_original
-
-        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
-        cleaned_path = project_store.resolve_asset_path(project_id, page.cleanedFile)
-        mask_path = (
-            project_store.resolve_asset_path(project_id, region.maskFile)
-            if region.maskFile
-            else None
-        )
-        restore_region_from_original(orig_path, cleaned_path, region.box, mask_path)
-        project_store.invalidate_previews(project_id, page.cleanedFile)
-
-    region.deleted = True
-    saved = project_store.save_project(project)
     return saved.model_dump()
 
 

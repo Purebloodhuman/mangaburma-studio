@@ -99,8 +99,8 @@ def export_vertical_strip(
             canvas.paste(im, (0, y))
             y += im.height + gap
 
-        # If requested slice height is smaller than a single page, crop sequentially
-        if requested_slice > 0 and chunk_h > slice_limit:
+        # Always slice when chunk height exceeds slice_limit (including format hard limits like 16,383px WebP)
+        if chunk_h > slice_limit:
             top = 0
             while top < chunk_h:
                 bottom = min(chunk_h, top + slice_limit)

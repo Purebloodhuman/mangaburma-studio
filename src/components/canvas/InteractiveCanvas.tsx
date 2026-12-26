@@ -121,6 +121,7 @@ export const InteractiveCanvas: React.FC = () => {
   const setSplitRatio = useStudioStore((s) => s.setSplitRatio);
   const setCanvasTool = useStudioStore((s) => s.setCanvasTool);
   const updateRegion = useStudioStore((s) => s.updateRegion);
+  const commitRegionBoxDrag = useStudioStore((s) => s.commitRegionBoxDrag);
   const addManualRegion = useStudioStore((s) => s.addManualRegion);
   const deleteRegionWithRestore = useStudioStore((s) => s.deleteRegionWithRestore);
 
@@ -138,9 +139,7 @@ export const InteractiveCanvas: React.FC = () => {
   const focusTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
   const zoomRef = useRef(0.7);
-  zoomRef.current = zoom;
   const panRef = useRef({ x: 0, y: 0 });
-  panRef.current = pan;
   const viewportRafRef = useRef<number>(0);
   const pendingViewportRef = useRef<{ zoom?: number; pan?: { x: number; y: number } } | null>(null);
   const boxDragRafRef = useRef<number>(0);
@@ -226,6 +225,25 @@ export const InteractiveCanvas: React.FC = () => {
   const bufferW = page ? Math.max(1, Math.round(page.width * previewScale)) : 1;
   const bufferH = page ? Math.max(1, Math.round(page.height * previewScale)) : 1;
 
+  const commitViewportImmediate = useCallback(
+    (nextZoom?: number, nextPan?: { x: number; y: number }) => {
+      if (viewportRafRef.current) {
+        cancelAnimationFrame(viewportRafRef.current);
+        viewportRafRef.current = 0;
+      }
+      pendingViewportRef.current = null;
+      if (nextZoom !== undefined) {
+        zoomRef.current = nextZoom;
+        setZoom(nextZoom);
+      }
+      if (nextPan !== undefined) {
+        panRef.current = nextPan;
+        setPan(nextPan);
+      }
+    },
+    []
+  );
+
   const scheduleViewportUpdate = useCallback(
     (nextZoom?: number, nextPan?: { x: number; y: number }) => {
       if (nextZoom !== undefined) zoomRef.current = nextZoom;
@@ -295,9 +313,8 @@ export const InteractiveCanvas: React.FC = () => {
     const fitted = Math.max(0.1, Math.min(1.5, Math.min(zx, zy)));
     hasCustomZoomRef.current = false;
     setIsFocusing(false);
-    setZoom(fitted);
-    setPan({ x: 0, y: 0 });
-  }, []);
+    commitViewportImmediate(fitted, { x: 0, y: 0 });
+  }, [commitViewportImmediate]);
 
   const fitToWidth = useCallback(() => {
     const pg = useStudioStore
@@ -309,11 +326,10 @@ export const InteractiveCanvas: React.FC = () => {
     const fitted = Math.max(0.1, Math.min(4.0, (rect.width - pad) / Math.max(1, pg.width)));
     hasCustomZoomRef.current = true;
     setIsFocusing(false);
-    setZoom(fitted);
     const scaledH = pg.height * fitted;
     const topY = scaledH > rect.height ? Math.round((scaledH - rect.height) / 2) - 24 : 0;
-    setPan({ x: 0, y: topY });
-  }, []);
+    commitViewportImmediate(fitted, { x: 0, y: topY });
+  }, [commitViewportImmediate]);
 
   const focusBurmeseInputById = useCallback((regionId: string) => {
     const st = useStudioStore.getState();
@@ -389,7 +405,7 @@ export const InteractiveCanvas: React.FC = () => {
       const rect = containerRef.current.getBoundingClientRect();
       const scaledH = pg.height * zoomRef.current;
       const topY = scaledH > rect.height ? Math.round((scaledH - rect.height) / 2) - 24 : 0;
-      setPan({ x: 0, y: topY });
+      commitViewportImmediate(undefined, { x: 0, y: topY });
     }
 
     setCleanUndoDepth(0);
@@ -460,11 +476,10 @@ export const InteractiveCanvas: React.FC = () => {
     if (nextZoom !== zoomRef.current) {
       hasCustomZoomRef.current = true;
     }
-    setZoom(nextZoom);
-    setPan({ x: nextPanX, y: nextPanY });
+    commitViewportImmediate(nextZoom, { x: nextPanX, y: nextPanY });
     setFocusPulseId(target.id);
     pulseTimerRef.current = window.setTimeout(() => setFocusPulseId(null), 700);
-  }, [selectedRegionId, selectionSeq, selectionSource, page?.id]);
+  }, [selectedRegionId, selectionSeq, selectionSource, page?.id, commitViewportImmediate]);
 
   useEffect(() => {
     return () => {
@@ -790,23 +805,6 @@ export const InteractiveCanvas: React.FC = () => {
       ) {
         e.preventDefault();
         setBrushDiameter((d) => Math.min(240, Math.round(d * 1.25) === d ? d + 2 : Math.round(d * 1.25)));
-      } else if (
-        (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === "z" &&
-        !e.shiftKey &&
-        st.canvasTool === "clean_brush" &&
-        cleanUndoDepth > 0
-      ) {
-        e.preventDefault();
-        void handleUndoCleanup();
-      } else if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.key.toLowerCase() === "y" || (e.key.toLowerCase() === "z" && e.shiftKey)) &&
-        st.canvasTool === "clean_brush" &&
-        cleanRedoDepth > 0
-      ) {
-        e.preventDefault();
-        void handleRedoCleanup();
       } else if (e.key === "Delete" || e.key === "Backspace") {
         if (st.selectedRegionId && st.activePageId && st.canvasTool === "select") {
           e.preventDefault();
@@ -855,10 +853,32 @@ export const InteractiveCanvas: React.FC = () => {
       setSpaceDown(false);
       setPeekOriginal(false);
     };
+    // Capture-phase Undo/Redo in Clean Up mode so it consumes Ctrl+Z/Ctrl+Y before App.tsx
+    // and never triggers both brush undo AND an unrelated project text/box undo at the same time.
+    const onCleanupUndoRedoCapture = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const st = useStudioStore.getState();
+      if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
+      if (st.canvasTool !== "clean_brush") return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey && cleanUndoDepth > 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        void handleUndoCleanup();
+      } else if ((key === "y" || (key === "z" && e.shiftKey)) && cleanRedoDepth > 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        void handleRedoCleanup();
+      }
+    };
+    window.addEventListener("keydown", onCleanupUndoRedoCapture, true);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onWindowBlur);
     return () => {
+      window.removeEventListener("keydown", onCleanupUndoRedoCapture, true);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onWindowBlur);
@@ -1169,8 +1189,8 @@ export const InteractiveCanvas: React.FC = () => {
         kind: "pan",
         startX: e.clientX,
         startY: e.clientY,
-        origPanX: pan.x,
-        origPanY: pan.y,
+        origPanX: panRef.current.x,
+        origPanY: panRef.current.y,
       });
       return;
     }
@@ -1364,13 +1384,12 @@ export const InteractiveCanvas: React.FC = () => {
       }
       const pending = pendingBoxDragRef.current;
       pendingBoxDragRef.current = null;
-      if (pending && pending.regionId === drag.regionId) {
-        updateRegion(pending.pageId, pending.regionId, { box: pending.box }, true);
-      } else {
-        const latest = page.regions.find((r) => r.id === drag.regionId);
-        if (latest) {
-          updateRegion(page.id, drag.regionId, { box: { ...latest.box } }, true);
-        }
+      const finalBox =
+        pending && pending.regionId === drag.regionId
+          ? pending.box
+          : page.regions.find((r) => r.id === drag.regionId)?.box;
+      if (finalBox) {
+        commitRegionBoxDrag(page.id, drag.regionId, drag.origBox, finalBox);
       }
     }
     setDrag(null);

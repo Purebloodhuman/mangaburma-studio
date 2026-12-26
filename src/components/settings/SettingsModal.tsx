@@ -13,9 +13,10 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { engineApi } from "@/services/api";
-import { deleteApiKey, getApiKey, saveApiKey } from "@/services/tauri";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { deleteApiKey, getApiKey, isTauriRuntime, saveApiKey } from "@/services/tauri";
+import { APP_VERSION, useStudioStore } from "@/stores/useStudioStore";
 import {
   REASONING_LABELS,
   type DetectionScope,
@@ -46,8 +47,13 @@ export const SettingsModal: React.FC = () => {
     setDiscoveredModels,
     updatePrefs,
     buildActiveTranslatorConfig,
+    updateInfo,
+    checkForUpdates,
     showToast,
   } = useStudioStore();
+
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckMsg, setUpdateCheckMsg] = useState<string | null>(null);
 
   const [selectedProv, setSelectedProv] = useState<ProviderId>(prefs.provider);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
@@ -930,6 +936,65 @@ export const SettingsModal: React.FC = () => {
         {/* TAB 3: General & Shortcuts */}
         {settingsTab === "general" && (
           <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+            <div className="rounded-xl border studio-surface p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="font-heading font-bold flex items-center gap-2">
+                  <span>MangaBurma Studio</span>
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border studio-card studio-muted">
+                    v{APP_VERSION}
+                  </span>
+                </div>
+                <div className="text-[11px] studio-muted mt-0.5">
+                  {updateInfo
+                    ? `New version v${updateInfo.version} is available on GitHub Releases.`
+                    : updateCheckMsg || "Checks GitHub Releases automatically on startup."}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {updateInfo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isTauriRuntime()) {
+                        void openUrl(updateInfo.url).catch(() =>
+                          window.open(updateInfo.url, "_blank")
+                        );
+                      } else {
+                        window.open(updateInfo.url, "_blank", "noopener,noreferrer");
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--color-brand)] text-zinc-950 font-semibold cursor-pointer hover:opacity-90 transition-opacity whitespace-nowrap"
+                  >
+                    <span>Download v{updateInfo.version}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  onClick={async () => {
+                    setCheckingUpdate(true);
+                    setUpdateCheckMsg(null);
+                    const status = await checkForUpdates();
+                    setCheckingUpdate(false);
+                    if (status === "up_to_date") {
+                      setUpdateCheckMsg(`You are up to date (v${APP_VERSION}).`);
+                    } else if (status === "error") {
+                      setUpdateCheckMsg("Could not reach GitHub Releases (offline or rate-limited).");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border studio-card hover:border-[var(--color-border-strong)] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <ArrowsClockwise
+                    size={13}
+                    className={checkingUpdate ? "animate-spin" : ""}
+                    aria-hidden="true"
+                  />
+                  <span>{checkingUpdate ? "Checking..." : "Check for Updates"}</span>
+                </button>
+              </div>
+            </div>
+
             <div className="rounded-xl border studio-surface p-4 space-y-2">
               <div className="font-heading font-bold flex items-center gap-2">
                 <Keyboard size={15} className="text-[var(--color-brand)]" aria-hidden="true" />

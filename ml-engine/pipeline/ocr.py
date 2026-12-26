@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
 from typing import Optional
 import cv2
 import httpx
@@ -41,6 +42,7 @@ class RapidOCREngine(BaseOCR):
         self._engine: Optional[object] = None
         self._loaded_rec_path: Optional[str] = None
         self._auto_fetch_attempted: bool = False
+        self._lock = threading.RLock()
 
     def _ensure_english_rec_model(self) -> Optional[str]:
         """Return installed English PP-OCRv3 ONNX path, auto-caching the 8.6 MB model once if online."""
@@ -80,17 +82,18 @@ class RapidOCREngine(BaseOCR):
     def _get_engine(self):
         if RapidOCR is None:
             raise RuntimeError("rapidocr-onnxruntime is not installed")
-        en_rec_path = self._ensure_english_rec_model()
-        if self._engine is None or self._loaded_rec_path != en_rec_path:
-            # Disable 180° angle classifier (`use_cls=False`) so short uppercase comic words
-            # never flip upside-down, and use English-dedicated PP-OCRv3 rec when available
-            # for accurate English word spacing and zero CJK character hallucinations.
-            if en_rec_path:
-                self._engine = RapidOCR(use_cls=False, rec_model_path=en_rec_path)
-            else:
-                self._engine = RapidOCR(use_cls=False)
-            self._loaded_rec_path = en_rec_path
-        return self._engine
+        with self._lock:
+            en_rec_path = self._ensure_english_rec_model()
+            if self._engine is None or self._loaded_rec_path != en_rec_path:
+                # Disable 180° angle classifier (`use_cls=False`) so short uppercase comic words
+                # never flip upside-down, and use English-dedicated PP-OCRv3 rec when available
+                # for accurate English word spacing and zero CJK character hallucinations.
+                if en_rec_path:
+                    self._engine = RapidOCR(use_cls=False, rec_model_path=en_rec_path)
+                else:
+                    self._engine = RapidOCR(use_cls=False)
+                self._loaded_rec_path = en_rec_path
+            return self._engine
 
     def detect_full_page_lines(
         self, image_bgr: np.ndarray, max_dim: int = 2048
@@ -113,7 +116,8 @@ class RapidOCREngine(BaseOCR):
             scale = 1.0
             det_img = image_bgr
 
-        result, _ = engine(det_img, use_cls=False)
+        with self._lock:
+            result, _ = engine(det_img, use_cls=False)
         boxes: list[tuple[int, int, int, int, float, str]] = []
         if not result:
             return boxes
@@ -162,7 +166,8 @@ class RapidOCREngine(BaseOCR):
                 interpolation=cv2.INTER_AREA,
             )
 
-        result, _ = engine(padded, use_cls=False)
+        with self._lock:
+            result, _ = engine(padded, use_cls=False)
         if not result:
             return OCRResult(text="", confidence=0.0)
 

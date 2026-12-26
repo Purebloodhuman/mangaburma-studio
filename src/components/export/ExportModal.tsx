@@ -216,15 +216,17 @@ export const ExportModal: React.FC = () => {
           : imageFormat === "webp"
           ? "image/webp"
           : "image/png";
-      // When exporting at a capped width (e.g. 1600px Telegram / 1200px Webtoon), fetch a
-      // pre-scaled base image from the local engine instead of streaming a 15 MB 4K PNG!
-      const reqMaxDim =
+      // Only use the fast pre-scaled WebP preview for lossy formats (JPG/WebP) within the
+      // backend's 4096px cap; lossless PNG and tall webtoons (>4096px) always use the native file.
+      const scaledMaxDim =
         maxWidth > 0
           ? Math.max(
               maxWidth,
               Math.round((activePage.height / Math.max(1, activePage.width)) * maxWidth)
             )
           : undefined;
+      const reqMaxDim =
+        imageFormat !== "png" && scaledMaxDim && scaledMaxDim <= 4096 ? scaledMaxDim : undefined;
       const blob = await renderPageToBlob(
         engineApi.fileUrl(project.id, srcRel, imageCacheBust, reqMaxDim),
         activePage.width,
@@ -284,13 +286,15 @@ export const ExportModal: React.FC = () => {
           if (i >= totalPages) break;
           const page = project.pages[i];
           const srcRel = page.cleanedFile || page.originalFile;
-          const reqMaxDim =
+          const scaledMaxDim =
             targetMaxW && targetMaxW > 0
               ? Math.max(
                   targetMaxW,
                   Math.round((page.height / Math.max(1, page.width)) * targetMaxW)
                 )
               : undefined;
+          const reqMaxDim =
+            renderExt !== "png" && scaledMaxDim && scaledMaxDim <= 4096 ? scaledMaxDim : undefined;
           const blob = await renderPageToBlob(
             engineApi.fileUrl(project.id, srcRel, imageCacheBust, reqMaxDim),
             page.width,

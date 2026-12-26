@@ -175,16 +175,14 @@ class TranslationJob:
     project_id: str
     status: str = "running"  # running | done | error | cancelled
     events: list[dict[str, Any]] = field(default_factory=list)
-    subscribers: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+    subscribers: list[asyncio.Event] = field(default_factory=list)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled_emitted: bool = False
 
     def emit(self, event: dict[str, Any]) -> None:
         self.events.append(event)
-        for q in list(self.subscribers):
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                pass
+        for wake in list(self.subscribers):
+            wake.set()
 
 
 class PipelineOrchestrator:
@@ -203,6 +201,12 @@ class PipelineOrchestrator:
     def _invalidate_pixel_cache(self, project_id: str, page_id: str) -> None:
         self._pixel_cache.pop((project_id, page_id), None)
 
+    def _file_sig(self, path: Path) -> tuple[int, int]:
+        if not path.exists():
+            return (0, 0)
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+
     def _load_page_pixels(
         self,
         project_id: str,
@@ -211,20 +215,20 @@ class PipelineOrchestrator:
         cleaned_path: Path,
     ) -> tuple[np.ndarray, np.ndarray]:
         key = (project_id, page_id)
-        orig_mtime = orig_path.stat().st_mtime if orig_path.exists() else 0.0
-        clean_mtime = cleaned_path.stat().st_mtime if cleaned_path.exists() else 0.0
+        orig_sig = self._file_sig(orig_path)
+        clean_sig = self._file_sig(cleaned_path)
         entry = self._pixel_cache.get(key)
-        if entry is not None and entry["orig_mtime"] == orig_mtime:
+        if entry is not None and entry["orig_sig"] == orig_sig:
             self._pixel_cache.move_to_end(key)
             orig_bgr = entry["orig_bgr"]
             if cleaned_path.exists():
-                if entry["clean_mtime"] == clean_mtime and entry["cleaned_bgr"] is not None:
+                if entry["clean_sig"] == clean_sig and entry["cleaned_bgr"] is not None:
                     return orig_bgr, entry["cleaned_bgr"]
                 cleaned_bgr = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
                 if cleaned_bgr is None:
                     cleaned_bgr = orig_bgr.copy()
                 entry["cleaned_bgr"] = cleaned_bgr
-                entry["clean_mtime"] = clean_mtime
+                entry["clean_sig"] = clean_sig
                 return orig_bgr, cleaned_bgr
             return orig_bgr, orig_bgr.copy()
 
@@ -240,9 +244,9 @@ class PipelineOrchestrator:
             cleaned_bgr = orig_bgr.copy()
         self._pixel_cache[key] = {
             "orig_bgr": orig_bgr,
-            "orig_mtime": orig_mtime,
+            "orig_sig": orig_sig,
             "cleaned_bgr": cleaned_bgr,
-            "clean_mtime": clean_mtime,
+            "clean_sig": clean_sig,
         }
         self._pixel_cache.move_to_end(key)
         while len(self._pixel_cache) > 2:
@@ -261,9 +265,9 @@ class PipelineOrchestrator:
         key = (project_id, page_id)
         self._pixel_cache[key] = {
             "orig_bgr": orig_bgr,
-            "orig_mtime": orig_path.stat().st_mtime if orig_path.exists() else 0.0,
+            "orig_sig": self._file_sig(orig_path),
             "cleaned_bgr": cleaned_bgr,
-            "clean_mtime": cleaned_path.stat().st_mtime if cleaned_path.exists() else 0.0,
+            "clean_sig": self._file_sig(cleaned_path),
         }
         self._pixel_cache.move_to_end(key)
         while len(self._pixel_cache) > 2:
@@ -272,9 +276,9 @@ class PipelineOrchestrator:
     def warmup(self) -> None:
         """Pre-warm RapidOCR ONNX sessions silently after sidecar startup to avoid Page 1 cold stall."""
         try:
-            self._ocr._ensure_engine()
-        except Exception:
-            pass
+            self._ocr._get_engine()
+        except Exception as exc:
+            print(f"[Warmup] RapidOCR pre-warm skipped: {exc}")
 
     def _set_force_cpu(self, force_cpu: bool) -> None:
         if self._detector.force_cpu != force_cpu:
@@ -299,7 +303,10 @@ class PipelineOrchestrator:
             return False
         job.cancel_event.set()
         job.status = "cancelled"
-        job.emit({"type": "cancelled", "message": "Translation cancelled by user."})
+        task = self._tasks.get(job_id)
+        if (task is None or task.done()) and not job.cancelled_emitted:
+            job.cancelled_emitted = True
+            job.emit({"type": "cancelled", "message": "Translation cancelled by user."})
         return True
 
     async def subscribe(self, job_id: str) -> AsyncGenerator[str, None]:
@@ -308,28 +315,30 @@ class PipelineOrchestrator:
             yield f"data: {json.dumps({'type': 'error', 'message': 'Job not found'})}\n\n"
             return
 
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
-        # Replay past events first so late SSE subscribers never miss state
-        for ev in list(job.events):
-            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-        if job.status in ("done", "error", "cancelled"):
-            return
-
-        job.subscribers.append(queue)
+        # Register wake event BEFORE replaying history so no event emitted mid-replay can be dropped
+        wake = asyncio.Event()
+        job.subscribers.append(wake)
+        idx = 0
         try:
             while True:
-                try:
-                    ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                while idx < len(job.events):
+                    ev = job.events[idx]
+                    idx += 1
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     if ev.get("type") in ("complete", "error", "cancelled"):
-                        break
+                        return
+                if job.status in ("done", "error", "cancelled"):
+                    return
+                wake.clear()
+                if idx < len(job.events):
+                    continue
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=15.0)
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
-                    if job.status in ("done", "error", "cancelled"):
-                        break
         finally:
-            if queue in job.subscribers:
-                job.subscribers.remove(queue)
+            if wake in job.subscribers:
+                job.subscribers.remove(wake)
 
     def _run_vision_for_page(
         self,
@@ -526,6 +535,7 @@ class PipelineOrchestrator:
             for fut in futs:
                 fut.result()
         self._invalidate_pixel_cache(project_id, page_id)
+        project_store.invalidate_previews(project_id, cleaned_rel)
         return cleaned_rel, regions
 
     async def _maybe_vision_fallback(
@@ -773,13 +783,18 @@ class PipelineOrchestrator:
 
             # Pipeline prefetch: while the current chunk waits on the LLM API over the network,
             # pre-run local vision + cleaning for the next chunk on a single background worker thread!
-            prefetch_task: Optional[asyncio.Task[dict[str, tuple[str, list[TextRegion]]]]] = None
+            prefetch_task: Optional[
+                asyncio.Task[
+                    tuple[dict[str, tuple[str, list[TextRegion]]], dict[str, Exception]]
+                ]
+            ] = None
             prefetch_start: int = -1
 
             async def _prefetch_chunk(
                 pages_to_prep: list[PageRecord],
-            ) -> dict[str, tuple[str, list[TextRegion]]]:
+            ) -> tuple[dict[str, tuple[str, list[TextRegion]]], dict[str, Exception]]:
                 results: dict[str, tuple[str, list[TextRegion]]] = {}
+                errors: dict[str, Exception] = {}
                 for np_page in pages_to_prep:
                     if job.cancel_event.is_set():
                         raise asyncio.CancelledError()
@@ -788,20 +803,26 @@ class PipelineOrchestrator:
                     )
                     if not needs_v:
                         continue
-                    cleaned_rel, regs = await asyncio.to_thread(
-                        self._run_vision_for_page,
-                        project.id,
-                        np_page.id,
-                        np_page.filename,
-                        np_page.originalFile,
-                        project.readingDirection,
-                        copy.deepcopy(project.defaultStyle),
-                        job,
-                        req.translator.detectionScope,
-                        False,
-                    )
-                    results[np_page.id] = (cleaned_rel, regs)
-                return results
+                    try:
+                        cleaned_rel, regs = await asyncio.to_thread(
+                            self._run_vision_for_page,
+                            project.id,
+                            np_page.id,
+                            np_page.filename,
+                            np_page.originalFile,
+                            project.readingDirection,
+                            copy.deepcopy(project.defaultStyle),
+                            job,
+                            req.translator.detectionScope,
+                            False,
+                        )
+                        results[np_page.id] = (cleaned_rel, regs)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as pf_exc:
+                        # Isolate single-page vision error so remaining pages in the chunk still succeed
+                        errors[np_page.id] = pf_exc
+                return results, errors
 
             # Process in groups of `batch_size` (1 for Cloud APIs, 1-3 for local CLIs)
             try:
@@ -826,13 +847,15 @@ class PipelineOrchestrator:
                     try:
                         # Consume prefetched vision results if this chunk was pre-computed in background
                         prefetched_map: dict[str, tuple[str, list[TextRegion]]] = {}
+                        prefetched_errors: dict[str, Exception] = {}
                         if prefetch_task is not None and prefetch_start == start:
                             active_prefetch = prefetch_task
                             prefetch_task = None
                             prefetch_start = -1
-                            prefetched_map = await active_prefetch
+                            prefetched_map, prefetched_errors = await active_prefetch
 
                         # 1. Run local ONNX Vision + OCR + Cleaning for any page not yet prefetched
+                        ready_pages: list[PageRecord] = []
                         for page in chunk_pages:
                             if job.cancel_event.is_set():
                                 raise asyncio.CancelledError()
@@ -840,9 +863,31 @@ class PipelineOrchestrator:
                             page.error = None
                             project_store.save_project(project)
 
+                            if page.id in prefetched_errors:
+                                v_exc = prefetched_errors[page.id]
+                                page.status = "error"
+                                page.error = str(v_exc)
+                                failed_pages += 1
+                                completed += 1
+                                project_store.save_project(project)
+                                job.emit(
+                                    {
+                                        "type": "page_error",
+                                        "pageId": page.id,
+                                        "filename": page.filename,
+                                        "completed": completed,
+                                        "total": total,
+                                        "message": f"{page.filename} failed: {v_exc}",
+                                    }
+                                )
+                                if total == 1:
+                                    raise v_exc
+                                continue
+
                             if page.id in prefetched_map:
                                 page.cleanedFile, page.regions = prefetched_map[page.id]
                                 project_store.save_project(project)
+                                ready_pages.append(page)
                             else:
                                 should_run_vision = (not req.skipVision) and (
                                     (not req.retranslateOnly)
@@ -850,21 +895,48 @@ class PipelineOrchestrator:
                                     or (not page.regions)
                                 )
                                 if should_run_vision:
-                                    cleaned_rel, regs = await asyncio.to_thread(
-                                        self._run_vision_for_page,
-                                        project.id,
-                                        page.id,
-                                        page.filename,
-                                        page.originalFile,
-                                        project.readingDirection,
-                                        copy.deepcopy(project.defaultStyle),
-                                        job,
-                                        req.translator.detectionScope,
-                                        True,
-                                    )
-                                    page.cleanedFile = cleaned_rel
-                                    page.regions = regs
-                                    project_store.save_project(project)
+                                    try:
+                                        cleaned_rel, regs = await asyncio.to_thread(
+                                            self._run_vision_for_page,
+                                            project.id,
+                                            page.id,
+                                            page.filename,
+                                            page.originalFile,
+                                            project.readingDirection,
+                                            copy.deepcopy(project.defaultStyle),
+                                            job,
+                                            req.translator.detectionScope,
+                                            True,
+                                        )
+                                        page.cleanedFile = cleaned_rel
+                                        page.regions = regs
+                                        project_store.save_project(project)
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception as v_exc:
+                                        page.status = "error"
+                                        page.error = str(v_exc)
+                                        failed_pages += 1
+                                        completed += 1
+                                        project_store.save_project(project)
+                                        job.emit(
+                                            {
+                                                "type": "page_error",
+                                                "pageId": page.id,
+                                                "filename": page.filename,
+                                                "completed": completed,
+                                                "total": total,
+                                                "message": f"{page.filename} failed: {v_exc}",
+                                            }
+                                        )
+                                        if total == 1:
+                                            raise
+                                        continue
+                                ready_pages.append(page)
+
+                        if not ready_pages:
+                            continue
+                        chunk_pages = ready_pages
 
                         # 2. Optional Vision-LLM fallback for low-confidence crops
                         items_to_translate: list[tuple[PageRecord, TextRegion]] = []
@@ -1212,7 +1284,23 @@ class PipelineOrchestrator:
             )
         except asyncio.CancelledError:
             job.status = "cancelled"
-            job.emit({"type": "cancelled", "message": "Translation cancelled."})
+            try:
+                latest_proj = project_store.load_project(job.project_id)
+                dirty = False
+                for p in latest_proj.pages:
+                    if p.status == "processing":
+                        has_burmese = any(
+                            r.burmeseText.strip() for r in p.regions if not r.deleted
+                        )
+                        p.status = "review" if has_burmese else "pending"
+                        dirty = True
+                if dirty:
+                    project_store.save_project(latest_proj)
+            except Exception:
+                pass
+            if not job.cancelled_emitted:
+                job.cancelled_emitted = True
+                job.emit({"type": "cancelled", "message": "Translation cancelled by user."})
         except Exception as exc:
             job.status = "error"
             try:
@@ -1458,6 +1546,41 @@ class PipelineOrchestrator:
         project_store.save_project(project)
         u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
         return page, u_depth, r_depth
+
+    def restore_and_delete_region(
+        self,
+        project_id: str,
+        page_id: str,
+        region_id: str,
+    ) -> ProjectData:
+        """Restore original pixels under a deleted region, keeping pixel cache, undo stack, and previews in sync."""
+        project = project_store.load_project(project_id)
+        page = next((p for p in project.pages if p.id == page_id), None)
+        if not page:
+            raise FileNotFoundError(f"Page not found: {page_id}")
+        region = next((r for r in page.regions if r.id == region_id), None)
+        if not region:
+            raise FileNotFoundError(f"Region not found: {region_id}")
+
+        if page.cleanedFile:
+            orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+            cleaned_path = project_store.resolve_asset_path(project_id, page.cleanedFile)
+            if cleaned_path.exists():
+                orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+                if orig_bgr is not None:
+                    self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+                target_box = region.cleanedBox or region.box
+                mask_path = (
+                    project_store.resolve_asset_path(project_id, region.maskFile)
+                    if region.maskFile
+                    else None
+                )
+                restore_region_from_original(orig_path, cleaned_path, target_box, mask_path)
+                self._invalidate_pixel_cache(project_id, page_id)
+                project_store.invalidate_previews(project_id, page.cleanedFile)
+
+        region.deleted = True
+        return project_store.save_project(project)
 
     def apply_manual_cleanup(
         self,

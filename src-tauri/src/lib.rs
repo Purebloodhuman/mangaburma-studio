@@ -6,12 +6,21 @@ use std::path::PathBuf;
 use std::process::Command;
 use tauri::{Manager, RunEvent, State};
 
+fn resolve_data_dir(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| default_data_dir())
+}
+
 #[tauri::command]
-fn get_engine_info(state: State<'_, SidecarManager>) -> Result<EngineInfo, String> {
+fn get_engine_info(
+    app: tauri::AppHandle,
+    state: State<'_, SidecarManager>,
+) -> Result<EngineInfo, String> {
     if let Some(info) = state.get_info() {
         return Ok(info);
     }
-    let data_dir = default_data_dir();
+    let data_dir = resolve_data_dir(&app);
     state.start(data_dir)
 }
 
@@ -72,10 +81,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar)
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| default_data_dir());
+            let data_dir = resolve_data_dir(app.handle());
             let manager = app.state::<SidecarManager>();
             if let Err(err) = manager.start(data_dir) {
                 eprintln!("[MangaBurma] Warning: failed to auto-start ML engine: {err}");

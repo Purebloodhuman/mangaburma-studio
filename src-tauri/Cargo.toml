@@ -1,6 +1,6 @@
 [package]
 name = "mangaburma-studio"
-version = "0.1.4"
+version = "0.1.5"
 description = "English to Burmese Manga Translator Desktop Studio"
 authors = ["MangaBurma Studio"]
 edition = "2021"

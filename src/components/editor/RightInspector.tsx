@@ -195,11 +195,12 @@ RegionTranslationCard.displayName = "RegionTranslationCard";
 export const RightInspector: React.FC = () => {
   const hasProject = useStudioStore((s) => Boolean(s.project));
   const activePageId = useStudioStore((s) => s.activePageId);
-  const rawPage = useStudioStore((s) =>
-    s.project?.pages.find((p) => p.id === s.activePageId) ?? null
+  // Defer only page-switch ID by 1 frame so clicking a new page reveals the image instantly,
+  // while typing edits on the active page stay synchronous (preventing cursor jumps in textareas).
+  const deferredPageId = useDeferredValue(activePageId);
+  const page = useStudioStore((s) =>
+    s.project?.pages.find((p) => p.id === deferredPageId) ?? null
   );
-  // Defer heavy right-panel textarea card mounting by 1 frame so clicking a page reveals the image instantly!
-  const page = useDeferredValue(rawPage);
   const projectTone = useStudioStore((s) => s.project?.tone ?? "colloquial");
   const projectGlossary = useStudioStore((s) => s.project?.glossary ?? []);
   const projectKeepNames = useStudioStore(

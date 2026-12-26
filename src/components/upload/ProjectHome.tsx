@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import {
   ArrowRight,
+  ArrowSquareOut,
   BookOpenText,
   Cpu,
   DownloadSimple,
@@ -15,9 +16,10 @@ import {
   Trash,
   UploadSimple,
 } from "@phosphor-icons/react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickFolderNative, pickMangaFilesNative } from "@/services/tauri";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { APP_VERSION, useStudioStore } from "@/stores/useStudioStore";
 
 const WORKFLOW_STEPS = [
   { num: "01", title: "Upload", desc: "Images, folders, ZIP or CBZ" },
@@ -33,6 +35,7 @@ export const ProjectHome: React.FC = () => {
     localClis,
     models,
     recentProjects,
+    updateInfo,
     toggleTheme,
     createAndOpenProject,
     openProject,
@@ -126,9 +129,14 @@ export const ProjectHome: React.FC = () => {
             <BookOpenText size={18} weight="duotone" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-sm font-heading font-bold tracking-tight leading-none truncate">
-              MangaBurma Studio
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm font-heading font-bold tracking-tight leading-none truncate">
+                MangaBurma Studio
+              </h1>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border studio-surface studio-muted">
+                v{APP_VERSION}
+              </span>
+            </div>
             <p className="text-[11px] studio-muted mt-1 truncate">
               English → Burmese Manga Translator & Typesetter
             </p>
@@ -136,6 +144,23 @@ export const ProjectHome: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {updateInfo && (
+            <button
+              type="button"
+              onClick={() => {
+                if (isTauriRuntime()) {
+                  void openUrl(updateInfo.url).catch(() => window.open(updateInfo.url, "_blank"));
+                } else {
+                  window.open(updateInfo.url, "_blank", "noopener,noreferrer");
+                }
+              }}
+              title={`New version v${updateInfo.version} available on GitHub Releases`}
+              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] hover:opacity-90 font-semibold cursor-pointer transition-opacity whitespace-nowrap"
+            >
+              <span>Update v{updateInfo.version}</span>
+              <ArrowSquareOut size={13} aria-hidden="true" />
+            </button>
+          )}
           {health && (
             <span
               className="hidden md:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface whitespace-nowrap"

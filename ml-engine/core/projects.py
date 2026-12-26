@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
+import numpy as np
 from PIL import Image, ImageOps
 
 from core.config import PROJECTS_DIR
@@ -62,6 +63,8 @@ class ProjectStore:
         self, project_id: str, page_id: str, max_width: int = 280
     ) -> Path:
         """Generate once and cache a tiny ~15KB WebP thumbnail for silky sidebar scrolling."""
+        if not re.fullmatch(r"[a-zA-Z0-9_\-]+", page_id):
+            raise ValueError(f"Invalid page_id: {page_id}")
         pdir = self.ensure_dirs(project_id)
         thumb_path = pdir / "thumbs" / f"{page_id}.webp"
         if thumb_path.exists() and thumb_path.stat().st_size > 100:
@@ -108,8 +111,8 @@ class ProjectStore:
         safe_key = re.sub(r"[^a-zA-Z0-9._\-]", "_", rel_path)
         preview_path = pdir / "previews" / f"{safe_key}_{max_dim}.webp"
 
-        src_mtime = src_path.stat().st_mtime
-        if preview_path.exists() and preview_path.stat().st_mtime >= src_mtime:
+        src_mtime_ns = src_path.stat().st_mtime_ns
+        if preview_path.exists() and preview_path.stat().st_mtime_ns > src_mtime_ns:
             return preview_path
 
         with Image.open(src_path) as im:
@@ -290,12 +293,17 @@ class ProjectStore:
                     orientation = 1
 
                 # Fast zero-reencode path (~10x faster on 4K chapters!): write original valid
-                # PNG/JPEG/WebP bytes verbatim when no EXIF rotation or RGB conversion is needed.
+                # opaque PNG/JPEG/WebP bytes verbatim when no EXIF rotation, alpha compositing,
+                # or 16-bit scaling is needed.
                 ext_map = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
+                has_transparency = im.mode in ("RGBA", "LA") or (
+                    im.mode == "P" and "transparency" in im.info
+                )
                 if (
                     pil_fmt in ext_map
                     and orientation in (0, 1)
-                    and im.mode in ("RGB", "RGBA", "L", "LA", "P")
+                    and im.mode in ("RGB", "L", "P")
+                    and not has_transparency
                 ):
                     width, height = im.size
                     ext = ext_map[pil_fmt]
@@ -303,7 +311,20 @@ class ProjectStore:
                     out_path = originals_dir / stored_name
                     out_path.write_bytes(img_bytes)
                 else:
-                    im_fixed = ImageOps.exif_transpose(im).convert("RGB")
+                    im_t = ImageOps.exif_transpose(im)
+                    if im_t.mode in ("I;16", "I;16B", "I;16L", "I"):
+                        arr = np.array(im_t)
+                        arr8 = np.clip(arr >> 8, 0, 255).astype(np.uint8)
+                        im_fixed = Image.fromarray(arr8, mode="L").convert("RGB")
+                    elif im_t.mode in ("RGBA", "LA") or (
+                        im_t.mode == "P" and "transparency" in im_t.info
+                    ):
+                        rgba = im_t.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[3])
+                        im_fixed = bg
+                    else:
+                        im_fixed = im_t.convert("RGB")
                     width, height = im_fixed.size
                     ext = Path(filename).suffix.lower()
                     if ext not in (".png", ".jpg", ".jpeg", ".webp"):
@@ -354,7 +375,7 @@ class ProjectStore:
     def resolve_asset_path(self, project_id: str, rel_path: str) -> Path:
         pdir = self.project_dir(project_id).resolve()
         candidate = (pdir / rel_path).resolve()
-        if not str(candidate).startswith(str(pdir)):
+        if not candidate.is_relative_to(pdir):
             raise ValueError("Invalid asset path traversal")
         return candidate
 

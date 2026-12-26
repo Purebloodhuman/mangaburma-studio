@@ -10,6 +10,7 @@ from core.interfaces import BaseTranslator, TranslatedItem, TranslationItem
 from core.schemas import GlossaryEntry, TranslationTone, TranslatorConfig
 from llm.base import (
     TRANSLATION_JSON_SCHEMA,
+    _extract_json_object,
     build_manga_system_prompt,
     build_translation_user_prompt,
     clamp_effort,
@@ -141,7 +142,19 @@ class OpenAICompatTranslator(BaseTranslator):
             if resp.status_code >= 400:
                 raise RuntimeError(f"API error ({resp.status_code}): {resp.text[:320]}")
             data = resp.json()
-            raw_text = data["choices"][0]["message"]["content"]
+            if isinstance(data, dict) and data.get("error"):
+                err_obj = data["error"]
+                err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                if err_code in RETRYABLE_HTTP_STATUSES or "rate" in err_msg.lower() or "overloaded" in err_msg.lower():
+                    raise RetryableAPIError(503, f"Upstream API error: {err_msg[:300]}")
+                raise RuntimeError(f"API error: {err_msg[:300]}")
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not choices or not isinstance(choices, list):
+                raise RetryableAPIError(502, f"Empty choices in API response: {str(data)[:240]}")
+            raw_text = (choices[0].get("message") or {}).get("content")
+            if not raw_text:
+                raise RetryableAPIError(502, "Translator returned empty content")
             parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
             quality_issues = find_translation_quality_issues(items, parsed_items)
             if quality_issues and state["quality_retries"] < 1 and attempt_num <= config.maxRetries:
@@ -205,8 +218,11 @@ class OpenAICompatTranslator(BaseTranslator):
             if resp.status_code >= 400:
                 raise RuntimeError(f"Vision API error ({resp.status_code}): {resp.text[:280]}")
             data = resp.json()
-        raw = data["choices"][0]["message"]["content"]
-        parsed = json.loads(raw)
+        choices = data.get("choices") if isinstance(data, dict) else None
+        raw = (choices[0].get("message") or {}).get("content") if choices else ""
+        parsed = _extract_json_object(str(raw or ""))
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Vision API did not return a JSON object")
         return str(parsed.get("english", "")).strip(), normalize_myanmar_unicode(
             str(parsed.get("burmese", ""))
         )

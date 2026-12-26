@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -26,6 +29,7 @@ pub struct EngineInfo {
 pub struct SidecarManager {
     child: Mutex<Option<Child>>,
     info: Mutex<Option<EngineInfo>>,
+    start_lock: Mutex<()>,
 }
 
 impl SidecarManager {
@@ -33,14 +37,18 @@ impl SidecarManager {
         Self {
             child: Mutex::new(None),
             info: Mutex::new(None),
+            start_lock: Mutex::new(()),
         }
     }
 
     pub fn start(&self, data_dir: PathBuf) -> Result<EngineInfo, String> {
-        if let Ok(guard) = self.info.lock() {
-            if let Some(existing) = guard.as_ref() {
-                return Ok(existing.clone());
-            }
+        let _guard_start = self
+            .start_lock
+            .lock()
+            .map_err(|_| "Sidecar start lock poisoned".to_string())?;
+
+        if let Some(existing) = self.get_info() {
+            return Ok(existing);
         }
 
         std::fs::create_dir_all(&data_dir)
@@ -99,22 +107,31 @@ impl SidecarManager {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let child = cmd
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch ML engine sidecar: {e}"))?;
+
+        let ready = wait_for_port(&mut child, port, Duration::from_secs(35));
+        if !ready {
+            kill_child_tree(&mut child);
+            return Err(format!(
+                "ML engine sidecar exited or failed to bind 127.0.0.1:{port} within 35s"
+            ));
+        }
 
         if let Ok(mut guard) = self.child.lock() {
             *guard = Some(child);
         }
-
-        let ready = wait_for_port(port, Duration::from_secs(35));
 
         let info = EngineInfo {
             base_url: format!("http://127.0.0.1:{port}"),
             token,
             data_dir: data_dir.to_string_lossy().to_string(),
             platform: std::env::consts::OS.to_string(),
-            ready,
+            ready: true,
         };
 
         if let Ok(mut guard) = self.info.lock() {
@@ -125,28 +142,63 @@ impl SidecarManager {
     }
 
     pub fn get_info(&self) -> Option<EngineInfo> {
+        // Verify tracked sidecar child is still alive; if it exited, clear cached info so retry restarts it
+        if let Ok(mut child_guard) = self.child.lock() {
+            if let Some(child) = child_guard.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    *child_guard = None;
+                    if let Ok(mut info_guard) = self.info.lock() {
+                        *info_guard = None;
+                    }
+                    return None;
+                }
+            }
+        }
         self.info.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn stop(&self) {
+        if let Ok(mut info_guard) = self.info.lock() {
+            *info_guard = None;
+        }
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
-                #[cfg(target_os = "windows")]
-                {
-                    let pid = child.id().to_string();
-                    let mut kill_cmd = Command::new("taskkill");
-                    kill_cmd
-                        .args(["/F", "/T", "/PID", &pid])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW);
-                    let _ = kill_cmd.status();
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
             }
         }
     }
+}
+
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        let pid = child.id().to_string();
+        let mut kill_cmd = Command::new("taskkill");
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = kill_cmd.status();
+    }
+    #[cfg(unix)]
+    {
+        // Terminate the entire process group (uvicorn reloader + worker + any CLI subprocess)
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        thread::sleep(Duration::from_millis(120));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Drop for SidecarManager {
@@ -170,10 +222,18 @@ fn generate_session_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn wait_for_port(port: u16, timeout: Duration) -> bool {
+fn wait_for_port(child: &mut Child, port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        // Abort immediately if the sidecar process crashed instead of freezing for 35s
+        if let Ok(Some(_)) = child.try_wait() {
+            return false;
+        }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            // Confirm our own child is still alive after TCP connect
+            if let Ok(Some(_)) = child.try_wait() {
+                return false;
+            }
             return true;
         }
         thread::sleep(Duration::from_millis(150));

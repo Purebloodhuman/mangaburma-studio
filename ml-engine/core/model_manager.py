@@ -142,17 +142,24 @@ class ModelManager:
             return True
         return False
 
-    def delete_model(self, model_id: str) -> bool:
+    async def delete_model(self, model_id: str) -> bool:
         spec = MODEL_SPECS.get(model_id)
         if not spec or spec.builtin:
             return False
         self.cancel_download(model_id)
+        task = self._tasks.pop(model_id, None)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except (asyncio.CancelledError, Exception):
+                pass
         target = self.models_dir / spec.filename
         if target.exists():
-            target.unlink()
+            target.unlink(missing_ok=True)
         part = self.models_dir / f"{spec.filename}.part"
         if part.exists():
-            part.unlink()
+            part.unlink(missing_ok=True)
         self._states.pop(model_id, None)
         return True
 
