@@ -25,7 +25,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
-export const APP_VERSION = "0.1.2";
+export const APP_VERSION = "0.1.3";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -58,6 +58,7 @@ interface SavedProviderPrefs {
   visionProvider: ProviderId | null;
   visionModel: string;
   batchPages: number;
+  parallelPages: number;
   forceCpu: boolean;
   detectionScope: DetectionScope;
   keepNamesInEnglish: boolean;
@@ -95,6 +96,7 @@ const DEFAULT_PREFS: SavedProviderPrefs = {
   visionProvider: null,
   visionModel: "",
   batchPages: 1,
+  parallelPages: 1,
   forceCpu: false,
   detectionScope: "bubbles_and_margins",
   keepNamesInEnglish: false,
@@ -136,6 +138,9 @@ function persistPrefs(prefs: SavedProviderPrefs) {
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 const seriesSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let lastUndoCoalesceKey: string | null = null;
+let lastUndoCoalesceAt = 0;
+const UNDO_COALESCE_MS = 450;
 
 interface JobProgressState {
   active: boolean;
@@ -510,6 +515,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   undo: () => {
     const { past, project, future } = get();
     if (!past.length || !project) return;
+    lastUndoCoalesceKey = null;
     const prev = past[past.length - 1];
     set({
       project: prev,
@@ -522,6 +528,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   redo: () => {
     const { future, project, past } = get();
     if (!future.length || !project) return;
+    lastUndoCoalesceKey = null;
     const next = future[0];
     set({
       project: next,
@@ -541,7 +548,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (regIdx === -1) return;
 
     // Shallow structural sharing: keep all untouched pages & regions by reference so React.memo skips them!
-    const prevSnapshot = recordUndo ? cloneProject(current) : null;
+    // Coalesce rapid slider drags / arrow nudges on the same region within 450ms into 1 undo step
+    // so dragging a slider doesn't clone 25 full copies of the chapter into RAM.
+    const now = Date.now();
+    const coalesceKey = `${pageId}:${regionId}:${Object.keys(patch).sort().join(",")}`;
+    const shouldSnapshot =
+      recordUndo &&
+      !(lastUndoCoalesceKey === coalesceKey && now - lastUndoCoalesceAt < UNDO_COALESCE_MS);
+    if (recordUndo) {
+      lastUndoCoalesceKey = coalesceKey;
+      lastUndoCoalesceAt = now;
+    }
+
+    const prevSnapshot = shouldSnapshot ? cloneProject(current) : null;
     const nextRegion = { ...page.regions[regIdx], ...patch };
     const nextRegions = page.regions.slice();
     nextRegions[regIdx] = nextRegion;
@@ -553,7 +572,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       project: nextProject,
       past: prevSnapshot ? [...s.past.slice(-39), prevSnapshot] : s.past,
-      future: prevSnapshot ? [] : s.future,
+      future: recordUndo ? [] : s.future,
     }));
 
     if (saveTimer) clearTimeout(saveTimer);
@@ -986,6 +1005,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       visionModel: prefs.visionModel,
       visionApiKey,
       batchPages: prefs.batchPages,
+      parallelPages: prefs.parallelPages ?? 1,
       forceCpu: prefs.forceCpu,
       detectionScope: prefs.detectionScope || "bubbles_and_margins",
       keepNamesInEnglish: Boolean(get().project?.keepNamesInEnglish ?? prefs.keepNamesInEnglish),

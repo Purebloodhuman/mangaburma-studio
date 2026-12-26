@@ -1,20 +1,30 @@
-import React, { useEffect } from "react";
+import React, { Suspense, lazy, useEffect } from "react";
 import { SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { InteractiveCanvas } from "@/components/canvas/InteractiveCanvas";
-import { ShortcutsOverlay } from "@/components/common/ShortcutsOverlay";
 import { RightInspector } from "@/components/editor/RightInspector";
-import { ExportModal } from "@/components/export/ExportModal";
 import { PagesSidebar } from "@/components/layout/PagesSidebar";
 import { TopToolbar } from "@/components/layout/TopToolbar";
-import { SettingsModal } from "@/components/settings/SettingsModal";
 import { ProjectHome } from "@/components/upload/ProjectHome";
 import { useStudioStore } from "@/stores/useStudioStore";
+
+const SettingsModal = lazy(() =>
+  import("@/components/settings/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const ExportModal = lazy(() =>
+  import("@/components/export/ExportModal").then((m) => ({ default: m.ExportModal }))
+);
+const ShortcutsOverlay = lazy(() =>
+  import("@/components/common/ShortcutsOverlay").then((m) => ({ default: m.ShortcutsOverlay }))
+);
 
 export const App: React.FC = () => {
   const engineReady = useStudioStore((s) => s.engineReady);
   const engineError = useStudioStore((s) => s.engineError);
   const theme = useStudioStore((s) => s.theme);
   const hasProject = useStudioStore((s) => Boolean(s.project));
+  const settingsOpen = useStudioStore((s) => s.settingsOpen);
+  const exportOpen = useStudioStore((s) => s.exportOpen);
+  const shortcutsOpen = useStudioStore((s) => s.shortcutsOpen);
   const toast = useStudioStore((s) => s.toast);
   const bootstrap = useStudioStore((s) => s.bootstrap);
   const checkForUpdates = useStudioStore((s) => s.checkForUpdates);
@@ -123,9 +133,11 @@ export const App: React.FC = () => {
         </>
       )}
 
-      <SettingsModal />
-      <ExportModal />
-      <ShortcutsOverlay />
+      <Suspense fallback={null}>
+        {settingsOpen && <SettingsModal />}
+        {exportOpen && <ExportModal />}
+        {shortcutsOpen && <ShortcutsOverlay />}
+      </Suspense>
 
       {/* Studio Toast */}
       {toast && (

@@ -12,6 +12,9 @@ from core.schemas import BoundingBox
 from pipeline.detector import _estimate_ink_mask_in_crop
 
 
+FAST_PNG_PARAMS = [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+
+
 class HybridInpainter(BaseInpainter):
     """
     Two-tier non-destructive bubble cleaner:
@@ -207,11 +210,11 @@ def restore_region_from_original(
                 + cleaned[y1:y2, x1:x2].astype(np.float32) * (1.0 - alpha)
             )
             cleaned[y1:y2, x1:x2] = np.clip(patch, 0, 255).astype(np.uint8)
-            cv2.imwrite(str(cleaned_path), cleaned)
+            cv2.imwrite(str(cleaned_path), cleaned, FAST_PNG_PARAMS)
             return
 
     cleaned[y1:y2, x1:x2] = orig[y1:y2, x1:x2]
-    cv2.imwrite(str(cleaned_path), cleaned)
+    cv2.imwrite(str(cleaned_path), cleaned, FAST_PNG_PARAMS)
 
 
 def apply_manual_cleanup(

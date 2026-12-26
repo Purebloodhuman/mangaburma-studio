@@ -126,6 +126,7 @@ class TranslatorConfig(BaseModel):
     visionModel: str = ""
     visionApiKey: str = ""
     batchPages: int = 1
+    parallelPages: int = Field(default=1, ge=1, le=3)
     forceCpu: bool = False
     detectionScope: DetectionScope = "bubbles_and_margins"
     keepNamesInEnglish: bool = False

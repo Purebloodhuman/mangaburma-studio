@@ -17,6 +17,8 @@ export function buildCanvasFont(style: TextStyle, fontSize: number): string {
 
 const layoutCache = new Map<string, FittedTextLayout>();
 const MAX_LAYOUT_CACHE = 400;
+const pageBaseFontCache = new Map<string, number | undefined>();
+const MAX_PAGE_BASE_CACHE = 48;
 
 /**
  * Binary-search optimal font size for Burmese text inside a speech bubble box
@@ -147,6 +149,21 @@ export function computePageDialogueFontSize(
   );
   if (candidates.length < 2) return undefined;
 
+  const refW = pageWidth && pageWidth > 0 ? pageWidth : 1600;
+  // Cache page dialogue base size by region box/length/font signature so typing in 1 bubble
+  // doesn't re-search every other bubble on every keystroke!
+  const cacheKey =
+    `${refW}|` +
+    candidates
+      .map(
+        (r) =>
+          `${Math.round(r.box.w)}x${Math.round(r.box.h)}:${r.burmeseText.trim().length}:${r.style.fontFamily}:${r.style.bold ? 1 : 0}`
+      )
+      .join(";");
+  if (pageBaseFontCache.has(cacheKey)) {
+    return pageBaseFontCache.get(cacheKey);
+  }
+
   const sizes: number[] = [];
   for (const reg of candidates) {
     const layout = layoutRegionText(
@@ -162,10 +179,16 @@ export function computePageDialogueFontSize(
   sizes.sort((a, b) => a - b);
   // Use 65th percentile so a few tight/crowded boxes never drag down spacious dialogue boxes
   const p65 = sizes[Math.min(sizes.length - 1, Math.floor(sizes.length * 0.65))];
-  const refW = pageWidth && pageWidth > 0 ? pageWidth : 1600;
   const minBase = Math.round(Math.max(18, refW * 0.0175));
   const maxBase = Math.round(Math.max(30, Math.min(136, refW * 0.03)));
-  return Math.max(minBase, Math.min(maxBase, p65));
+  const result = Math.max(minBase, Math.min(maxBase, p65));
+
+  if (pageBaseFontCache.size >= MAX_PAGE_BASE_CACHE) {
+    const firstKey = pageBaseFontCache.keys().next().value;
+    if (firstKey !== undefined) pageBaseFontCache.delete(firstKey);
+  }
+  pageBaseFontCache.set(cacheKey, result);
+  return result;
 }
 
 /**
@@ -316,45 +339,73 @@ export async function renderPageToBlob(
   maxWidth?: number | null
 ): Promise<Blob> {
   await ensureFontsLoaded();
-  const img = await loadImage(baseImageUrl);
 
-  const srcW = img.naturalWidth || width;
-  const srcH = img.naturalHeight || height;
-  const scale = maxWidth && maxWidth > 0 && srcW > maxWidth ? maxWidth / srcW : 1;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(srcW * scale));
-  canvas.height = Math.max(1, Math.round(srcH * scale));
-
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("2D canvas context unavailable");
-  }
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-  ctx.save();
-  if (scale !== 1) {
-    ctx.scale(scale, scale);
-  }
-  const pageBaseFontSize = computePageDialogueFontSize(ctx, regions, srcW);
-  for (const reg of regions) {
-    if (!reg.deleted) {
-      drawTextRegion(ctx, reg, srcW, pageBaseFontSize);
+  // Prefer createImageBitmap so 4K GPU textures can be explicitly released via .close()
+  // right after each page renders (keeps RAM flat across 40+ page exports).
+  let bitmap: ImageBitmap | null = null;
+  let imgEl: HTMLImageElement | null = null;
+  if (typeof createImageBitmap === "function") {
+    try {
+      const resp = await fetch(baseImageUrl);
+      if (resp.ok) {
+        const blob = await resp.blob();
+        bitmap = await createImageBitmap(blob);
+      }
+    } catch {
+      bitmap = null;
     }
   }
-  ctx.restore();
+  if (!bitmap) {
+    imgEl = await loadImage(baseImageUrl);
+  }
 
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) reject(new Error("Failed to encode rendered manga page"));
-        else resolve(blob);
-      },
-      mimeType,
-      quality
-    );
-  });
+  try {
+    // Use logical page dimensions for vector Burmese layout coordinates so pre-scaled
+    // base images (?max_dim=...) align 1:1 with native bubble box coordinates!
+    const logicalW = width || (bitmap ? bitmap.width : imgEl!.naturalWidth);
+    const logicalH = height || (bitmap ? bitmap.height : imgEl!.naturalHeight);
+    const scale = maxWidth && maxWidth > 0 && logicalW > maxWidth ? maxWidth / logicalW : 1;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(logicalW * scale));
+    canvas.height = Math.max(1, Math.round(logicalH * scale));
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("2D canvas context unavailable");
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap || imgEl!, 0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    if (scale !== 1) {
+      ctx.scale(scale, scale);
+    }
+    const pageBaseFontSize = computePageDialogueFontSize(ctx, regions, logicalW);
+    for (const reg of regions) {
+      if (!reg.deleted) {
+        drawTextRegion(ctx, reg, logicalW, pageBaseFontSize);
+      }
+    }
+    ctx.restore();
+
+    const outBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) reject(new Error("Failed to encode rendered manga page"));
+          else resolve(blob);
+        },
+        mimeType,
+        quality
+      );
+    });
+    // Explicitly release backing canvas GPU buffer immediately
+    canvas.width = 0;
+    canvas.height = 0;
+    return outBlob;
+  } finally {
+    bitmap?.close();
+  }
 }

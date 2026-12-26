@@ -123,6 +123,7 @@ export interface TranslatorConfig {
   visionModel: string;
   visionApiKey: string;
   batchPages: number;
+  parallelPages?: number;
   forceCpu: boolean;
   detectionScope: DetectionScope;
   keepNamesInEnglish: boolean;

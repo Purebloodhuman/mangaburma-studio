@@ -752,3 +752,66 @@ def test_bubble_interior_expansion_and_dark_bubble_cleanup():
     cleaned_dark = inp.inpaint_region(dark_img, dark_box, mode="auto")
     cleaned_med = float(np.median(cv2.cvtColor(cleaned_dark[105:155, 72:188], cv2.COLOR_BGR2GRAY)))
     assert cleaned_med < 55.0
+
+
+@pytest.mark.asyncio
+async def test_parallel_cloud_translation_wave(tmp_path: Path, monkeypatch):
+    import asyncio
+    from core import projects as projects_mod
+    from core.interfaces import TranslatedItem
+    from core.schemas import TextRegion, TranslateJobRequest, TranslatorConfig
+    from pipeline import orchestrator as orch_mod
+
+    temp_store = ProjectStore(tmp_path / "projects_parallel")
+    monkeypatch.setattr(projects_mod, "project_store", temp_store)
+    monkeypatch.setattr(orch_mod, "project_store", temp_store)
+
+    img = np.full((240, 240, 3), 255, dtype=np.uint8)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    proj = temp_store.create_project("Parallel Cloud Test")
+    proj = temp_store.add_image_bytes(
+        proj.id,
+        [("01.png", buf.tobytes()), ("02.png", buf.tobytes())],
+    )
+    for idx, pg in enumerate(proj.pages, start=1):
+        pg.cleanedFile = pg.originalFile
+        pg.regions = [
+            TextRegion(
+                id=f"{pg.id}_r1",
+                order=1,
+                box=BoundingBox(x=20, y=20, w=120, h=60),
+                englishText=f"HELLO PAGE {idx}",
+            )
+        ]
+    temp_store.save_project(proj)
+
+    calls: list[str] = []
+
+    class FakeCloudTranslator:
+        async def translate_batch(self, items, **kwargs):
+            calls.append(items[0].id)
+            await asyncio.sleep(0.05)
+            return (
+                [TranslatedItem(id=it.id, burmese=f"မင်္ဂလာပါ {it.english}") for it in items],
+                f"Translated {items[0].id}",
+            )
+
+    monkeypatch.setattr(orch_mod, "get_translator", lambda _prov: FakeCloudTranslator())
+
+    orch = orch_mod.PipelineOrchestrator()
+    req = TranslateJobRequest(
+        pageIds=[p.id for p in proj.pages],
+        translator=TranslatorConfig(provider="gemini", parallelPages=2, requestDelaySec=0),
+        skipVision=True,
+    )
+    job = orch.start_job(proj.id, req)
+    await orch._tasks[job.id]
+
+    assert job.status == "done"
+    assert len(calls) == 2
+    saved = temp_store.load_project(proj.id)
+    assert all(p.status == "review" for p in saved.pages)
+    assert saved.pages[0].regions[0].burmeseText.startswith("မင်္ဂလာပါ")
+    assert saved.pages[1].regions[0].burmeseText.startswith("မင်္ဂလာပါ")

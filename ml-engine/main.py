@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
+import threading
 from pathlib import Path
 from typing import Optional
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -12,7 +14,6 @@ from pydantic import BaseModel
 from core.config import DATA_DIR, EXPORTS_DIR, LOCAL_TOKEN
 from core.glossaries import glossary_store
 from core.model_manager import model_manager
-from core.onnx_runtime import get_runtime_info
 from core.projects import project_store
 from core.schemas import (
     ExportConfig,
@@ -25,18 +26,40 @@ from core.schemas import (
     SeriesGlossary,
     TranslateJobRequest,
 )
-from exporter.cbz import export_cbz
-from exporter.common import ensure_output_dir
-from exporter.epub import export_epub
-from exporter.images_zip import export_images_folder, export_images_zip
-from exporter.pdf import export_pdf
-from exporter.vertical_strip import export_vertical_strip
 from llm.registry import PROVIDER_CATALOG, detect_local_clis, discover_models, get_translator
-from pipeline.inpainter import restore_region_from_original
-from pipeline.orchestrator import orchestrator
+
+_orchestrator_instance = None
+_orchestrator_lock = threading.Lock()
 
 
-app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.2")
+def get_orchestrator():
+    """Lazy-load OpenCV / RapidOCR / ONNX pipeline after Uvicorn binds so app boot is <1s."""
+    global _orchestrator_instance
+    if _orchestrator_instance is None:
+        with _orchestrator_lock:
+            if _orchestrator_instance is None:
+                from pipeline.orchestrator import orchestrator as _orch
+
+                _orchestrator_instance = _orch
+    return _orchestrator_instance
+
+
+def _background_warmup() -> None:
+    try:
+        orch = get_orchestrator()
+        orch.warmup()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Warm up OpenCV & RapidOCR quietly after the HTTP server is already accepting requests
+    threading.Thread(target=_background_warmup, daemon=True, name="ml-warmup").start()
+    yield
+
+
+app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.3", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -64,6 +87,8 @@ async def verify_local_token(request: Request, call_next):
 
 @app.get("/api/health")
 async def health():
+    from core.onnx_runtime import get_runtime_info
+
     return {
         "ok": True,
         "dataDir": str(DATA_DIR),
@@ -277,7 +302,12 @@ async def get_page_thumbnail(project_id: str, page_id: str, width: int = 280):
 
 
 @app.get("/api/projects/{project_id}/files/{rel_path:path}")
-async def get_project_file(project_id: str, rel_path: str, max_dim: Optional[int] = None):
+async def get_project_file(
+    project_id: str,
+    rel_path: str,
+    max_dim: Optional[int] = None,
+    v: Optional[str] = None,
+):
     try:
         if max_dim and max_dim > 0:
             clamped = max(512, min(4096, max_dim))
@@ -292,12 +322,13 @@ async def get_project_file(project_id: str, rel_path: str, max_dim: Optional[int
         raise HTTPException(status_code=400, detail=str(exc))
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="Asset not found")
-    # Immutable original pages can be cached aggressively by WebView2; cleaned images use no-store
-    cache_hdr = (
-        "public, max-age=31536000, immutable"
-        if rel_path.startswith("originals/")
-        else "no-store"
-    )
+    # Immutable originals and versioned (?v=...) cleaned images can be cached aggressively by WebView2
+    if rel_path.startswith("originals/"):
+        cache_hdr = "public, max-age=31536000, immutable"
+    elif v:
+        cache_hdr = "public, max-age=3600"
+    else:
+        cache_hdr = "no-store"
     return FileResponse(path, headers={"Cache-Control": cache_hdr})
 
 
@@ -320,6 +351,8 @@ async def restore_region_pixels(project_id: str, page_id: str, region_id: str):
         raise HTTPException(status_code=404, detail="Region not found")
 
     if page.cleanedFile:
+        from pipeline.inpainter import restore_region_from_original
+
         orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
         cleaned_path = project_store.resolve_asset_path(project_id, page.cleanedFile)
         mask_path = (
@@ -343,7 +376,7 @@ async def manual_cleanup_page(
 ):
     try:
         page, undo_depth, redo_depth = await asyncio.to_thread(
-            orchestrator.apply_manual_cleanup,
+            get_orchestrator().apply_manual_cleanup,
             project_id,
             page_id,
             body.shape,
@@ -369,7 +402,7 @@ async def manual_cleanup_page(
 async def undo_manual_cleanup_page(project_id: str, page_id: str):
     try:
         page, undo_depth, redo_depth = await asyncio.to_thread(
-            orchestrator.undo_manual_cleanup,
+            get_orchestrator().undo_manual_cleanup,
             project_id,
             page_id,
         )
@@ -390,7 +423,7 @@ async def undo_manual_cleanup_page(project_id: str, page_id: str):
 async def redo_manual_cleanup_page(project_id: str, page_id: str):
     try:
         page, undo_depth, redo_depth = await asyncio.to_thread(
-            orchestrator.redo_manual_cleanup,
+            get_orchestrator().redo_manual_cleanup,
             project_id,
             page_id,
         )
@@ -409,7 +442,7 @@ async def redo_manual_cleanup_page(project_id: str, page_id: str):
 
 @app.get("/api/projects/{project_id}/pages/{page_id}/cleanup-history")
 async def get_cleanup_history(project_id: str, page_id: str):
-    undo_depth, redo_depth = orchestrator.get_cleanup_history_depth(project_id, page_id)
+    undo_depth, redo_depth = get_orchestrator().get_cleanup_history_depth(project_id, page_id)
     return {
         "canUndoClean": undo_depth > 0,
         "undoDepth": undo_depth,
@@ -422,7 +455,7 @@ async def get_cleanup_history(project_id: str, page_id: str):
 async def restore_region_art_only(project_id: str, page_id: str, region_id: str):
     try:
         page, undo_depth, redo_depth = await asyncio.to_thread(
-            orchestrator.restore_region_art_only,
+            get_orchestrator().restore_region_art_only,
             project_id,
             page_id,
             region_id,
@@ -448,7 +481,7 @@ async def clean_manual_region(
 ):
     try:
         page, undo_depth, redo_depth = await asyncio.to_thread(
-            orchestrator.clean_manual_region,
+            get_orchestrator().clean_manual_region,
             project_id,
             page_id,
             body.box,
@@ -477,7 +510,7 @@ async def retranslate_region(
     body: RetranslateRegionRequest,
 ):
     try:
-        region = await orchestrator.retranslate_region(
+        region = await get_orchestrator().retranslate_region(
             project_id=project_id,
             page_id=page_id,
             region_id=region_id,
@@ -503,14 +536,14 @@ async def start_translation_job(project_id: str, req: TranslateJobRequest):
         project_store.load_project(project_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    job = orchestrator.start_job(project_id, req)
+    job = get_orchestrator().start_job(project_id, req)
     return {"jobId": job.id}
 
 
 @app.get("/api/jobs/{job_id}/events")
 async def stream_job_events(job_id: str):
     return StreamingResponse(
-        orchestrator.subscribe(job_id),
+        get_orchestrator().subscribe(job_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -522,7 +555,7 @@ async def stream_job_events(job_id: str):
 
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str):
-    return {"cancelled": orchestrator.cancel_job(job_id)}
+    return {"cancelled": get_orchestrator().cancel_job(job_id)}
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +569,8 @@ async def export_project(
     config_json: str = Form(...),
     pages: list[UploadFile] = File(...),
 ):
+    from exporter.common import ensure_output_dir
+
     try:
         project = project_store.load_project(project_id)
     except FileNotFoundError as exc:
@@ -557,16 +592,28 @@ async def export_project(
     out_dir = ensure_output_dir(config.outputDir, EXPORTS_DIR)
 
     if config.format == "images_folder":
+        from exporter.images_zip import export_images_folder
+
         return export_images_folder(page_blobs, out_dir, config, project.name)
     if config.format == "images_zip":
+        from exporter.images_zip import export_images_zip
+
         return export_images_zip(page_blobs, out_dir, config, project.name)
     if config.format == "cbz":
+        from exporter.cbz import export_cbz
+
         return export_cbz(page_blobs, out_dir, config, project.name)
     if config.format == "pdf":
+        from exporter.pdf import export_pdf
+
         return export_pdf(page_blobs, out_dir, config, project.name)
     if config.format == "epub":
+        from exporter.epub import export_epub
+
         return export_epub(page_blobs, out_dir, config, project.name)
     if config.format == "vertical_strip":
+        from exporter.vertical_strip import export_vertical_strip
+
         return export_vertical_strip(page_blobs, out_dir, config, project.name)
 
     raise HTTPException(status_code=400, detail=f"Unsupported export format: {config.format}")

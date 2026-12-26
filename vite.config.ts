@@ -12,6 +12,16 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "zustand"],
+          "icons-vendor": ["@phosphor-icons/react"],
+        },
+      },
+    },
+  },
   clearScreen: false,
   server: {
     port: 1420,
