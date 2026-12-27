@@ -24,9 +24,11 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { getRegionQaIssues, type QaIssue } from "@/lib/qa/regionQa";
+import { measureRegionDisplayFontSize } from "@/lib/renderer/pageRenderer";
 import { engineApi } from "@/services/api";
 import { useStudioStore } from "@/stores/useStudioStore";
 import {
+  AUTO_FIT_MODES,
   MYANMAR_FONTS,
   type GlossaryEntry,
   type TextRegion,
@@ -476,6 +478,11 @@ export const RightInspector: React.FC = () => {
     () => regions.find((r) => r.id === selectedRegionId) || null,
     [regions, selectedRegionId]
   );
+
+  const computedAutoFontSize = useMemo(() => {
+    if (!selectedRegion || !page) return 18;
+    return measureRegionDisplayFontSize(selectedRegion, page.width, page.regions);
+  }, [selectedRegion, page]);
 
   const focusBurmeseInput = useCallback((regionId: string) => {
     requestAnimationFrame(() => {
@@ -1306,17 +1313,104 @@ export const RightInspector: React.FC = () => {
               </div>
 
               <div className="space-y-2.5 rounded-xl border studio-card p-3">
-                <label className="flex items-center justify-between cursor-pointer">
-                  <span className="font-medium">Auto-Fit Inside Bubble</span>
+                <label className="flex items-center justify-between cursor-pointer gap-2">
+                  <span className="font-medium flex items-center gap-2 min-w-0">
+                    <span>Auto-Fit Inside Bubble</span>
+                    {selectedRegion.style.autoFit && (
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] font-mono text-[10px] font-semibold whitespace-nowrap">
+                        Auto · {computedAutoFontSize}px
+                      </span>
+                    )}
+                  </span>
                   <input
                     type="checkbox"
                     checked={selectedRegion.style.autoFit}
                     onChange={(e) =>
                       updateRegionStyle(page.id, selectedRegion.id, { autoFit: e.target.checked })
                     }
-                    className="accent-[var(--color-brand)]"
+                    className="accent-[var(--color-brand)] shrink-0"
                   />
                 </label>
+
+                {(() => {
+                  const activeFitMode = selectedRegion.style.fitMode ?? "balanced";
+                  const activeFitMeta =
+                    AUTO_FIT_MODES.find((m) => m.id === activeFitMode) ?? AUTO_FIT_MODES[1];
+                  return (
+                    <div className={`space-y-1.5 ${selectedRegion.style.autoFit ? "" : "opacity-55"}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] studio-muted">Bubble Fill</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              applyStyleToPage(page.id, { autoFit: true, fitMode: activeFitMode });
+                              useStudioStore
+                                .getState()
+                                .showToast(
+                                  `Set Bubble Fill to ${activeFitMeta.label} on this page.`,
+                                  "success"
+                                );
+                            }}
+                            title={`Apply ${activeFitMeta.label} fill to all bubbles on this page (keeps fonts & colors)`}
+                            className="px-1.5 py-0.5 rounded border studio-surface hover:border-[var(--color-border-strong)] text-[10px] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                          >
+                            Page
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              applyStyleToChapter({ autoFit: true, fitMode: activeFitMode });
+                              useStudioStore
+                                .getState()
+                                .showToast(
+                                  `Set Bubble Fill to ${activeFitMeta.label} across this chapter.`,
+                                  "success"
+                                );
+                            }}
+                            title={`Apply ${activeFitMeta.label} fill to every bubble in this chapter (keeps fonts & colors)`}
+                            className="px-1.5 py-0.5 rounded border border-[var(--color-brand)]/40 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] text-[10px] font-semibold cursor-pointer whitespace-nowrap hover:opacity-90 transition-opacity"
+                          >
+                            Chapter
+                          </button>
+                        </div>
+                      </div>
+                      <div
+                        role="group"
+                        aria-label="Auto-fit bubble fill size"
+                        className="grid grid-cols-4 gap-1"
+                      >
+                        {AUTO_FIT_MODES.map((m) => {
+                          const isActive = selectedRegion.style.autoFit && activeFitMode === m.id;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              aria-pressed={isActive}
+                              title={m.hint}
+                              onClick={() =>
+                                updateRegionStyle(page.id, selectedRegion.id, {
+                                  fitMode: m.id,
+                                  autoFit: true,
+                                })
+                              }
+                              className={`px-1 py-1.5 rounded-lg border text-[11px] whitespace-nowrap cursor-pointer transition-colors ${
+                                isActive
+                                  ? "border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] font-semibold"
+                                  : "studio-surface hover:border-[var(--color-border-strong)]"
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {selectedRegion.style.autoFit && (
+                        <p className="text-[10px] studio-muted leading-snug">{activeFitMeta.hint}</p>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className={selectedRegion.style.autoFit ? "opacity-45" : ""}>
                   <div className="flex justify-between text-[11px] studio-muted mb-1">

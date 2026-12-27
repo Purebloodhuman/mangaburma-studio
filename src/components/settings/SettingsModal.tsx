@@ -22,7 +22,9 @@ import { engineApi } from "@/services/api";
 import { deleteApiKey, getApiKey, isTauriRuntime, saveApiKey } from "@/services/tauri";
 import { APP_VERSION, useStudioStore } from "@/stores/useStudioStore";
 import {
+  AUTO_FIT_MODES,
   REASONING_LABELS,
+  type AutoFitMode,
   type DetectionScope,
   type ProviderId,
   type ReasoningEffort,
@@ -60,6 +62,8 @@ export const SettingsModal: React.FC = () => {
   const effectiveKeepNames = useStudioStore((s) =>
     s.project ? Boolean(s.project.keepNamesInEnglish) : Boolean(s.prefs.keepNamesInEnglish)
   );
+  const hasOpenProject = useStudioStore((s) => Boolean(s.project));
+  const currentDefaultFitMode: AutoFitMode = prefs.defaultFitMode ?? "balanced";
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckMsg, setUpdateCheckMsg] = useState<string | null>(null);
@@ -807,6 +811,62 @@ export const SettingsModal: React.FC = () => {
                         >
                           <div className="font-semibold text-xs">{title}</div>
                           <div className="text-[11px] studio-muted mt-0.5 leading-snug">{desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Default Bubble Fill (Auto-Fit Size) */}
+                  <div className="rounded-xl border studio-surface p-4 space-y-2.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="font-semibold">Default Bubble Fill (Auto-Fit Size)</div>
+                        <div className="text-[11px] studio-muted mt-0.5">
+                          Choose how aggressively Burmese text scales to fill available speech bubble space on newly translated chapters.
+                        </div>
+                      </div>
+                      {hasOpenProject && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const label =
+                              AUTO_FIT_MODES.find((m) => m.id === currentDefaultFitMode)?.label ??
+                              "Default";
+                            useStudioStore
+                              .getState()
+                              .applyStyleToChapter({ autoFit: true, fitMode: currentDefaultFitMode });
+                            showToast(
+                              `Applied ${label} Bubble Fill to current chapter.`,
+                              "success"
+                            );
+                          }}
+                          className="shrink-0 px-2.5 py-1.5 rounded-lg border border-[var(--color-brand)]/40 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] text-[11px] font-semibold cursor-pointer whitespace-nowrap hover:opacity-90 transition-opacity"
+                        >
+                          Apply to Current Chapter
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Default auto-fit bubble fill size"
+                      className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    >
+                      {AUTO_FIT_MODES.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          aria-pressed={currentDefaultFitMode === m.id}
+                          onClick={() => useStudioStore.getState().setDefaultFitMode(m.id)}
+                          className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                            currentDefaultFitMode === m.id
+                              ? "border-[var(--color-brand)] bg-[var(--color-brand-soft)]"
+                              : "studio-card hover:border-[var(--color-border-strong)]"
+                          }`}
+                        >
+                          <div className="font-semibold text-xs">{m.label}</div>
+                          <div className="text-[11px] studio-muted mt-0.5 leading-snug">
+                            {m.hint}
+                          </div>
                         </button>
                       ))}
                     </div>

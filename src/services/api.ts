@@ -1,4 +1,5 @@
 import type {
+  AutoFitMode,
   BoundingBox,
   EngineHealth,
   EngineInfo,
@@ -154,11 +155,15 @@ class EngineClient {
     return this.request<{ projects: ProjectSummary[] }>("/api/projects");
   }
 
-  createProject(name: string, readingDirection: "rtl" | "ltr" = "rtl") {
+  createProject(
+    name: string,
+    readingDirection: "rtl" | "ltr" = "rtl",
+    defaultFitMode: AutoFitMode = "balanced"
+  ) {
     return this.request<ProjectData>("/api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, readingDirection }),
+      body: JSON.stringify({ name, readingDirection, defaultFitMode }),
     });
   }
 

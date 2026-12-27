@@ -1,7 +1,7 @@
 {
   "name": "mangaburma-studio",
   "private": true,
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "English to Burmese Manga Translator Desktop Studio",
   "type": "module",
   "scripts": {

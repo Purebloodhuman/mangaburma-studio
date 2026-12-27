@@ -13,6 +13,7 @@ import {
 } from "@/services/tauri";
 import type {
   AppUpdateProgress,
+  AutoFitMode,
   BatchQueueState,
   BoundingBox,
   CanvasTool,
@@ -39,7 +40,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
 const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.2.2";
+export const APP_VERSION = "0.2.3";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -163,6 +164,7 @@ interface SavedProviderPrefs {
   forceCpu: boolean;
   detectionScope: DetectionScope;
   keepNamesInEnglish: boolean;
+  defaultFitMode: AutoFitMode;
   maxRetries: number;
   requestDelaySec: number;
 }
@@ -202,6 +204,7 @@ const DEFAULT_PREFS: SavedProviderPrefs = {
   forceCpu: false,
   detectionScope: "bubbles_and_margins",
   keepNamesInEnglish: false,
+  defaultFitMode: "balanced",
   maxRetries: 4,
   requestDelaySec: 0,
 };
@@ -395,6 +398,7 @@ interface StudioState {
   setReadingDirection: (dir: "rtl" | "ltr") => void;
   setTone: (tone: TranslationTone) => void;
   setKeepNamesInEnglish: (enabled: boolean) => void;
+  setDefaultFitMode: (mode: AutoFitMode) => void;
   setSeriesGlossaryId: (seriesId: string | null) => void;
   setGlossary: (glossary: GlossaryEntry[]) => void;
   refreshSeriesGlossaries: () => Promise<void>;
@@ -553,7 +557,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   createAndOpenProject: async (name, direction = "rtl") => {
     const keepNames = Boolean(get().prefs.keepNamesInEnglish);
-    let project = await engineApi.createProject(name, direction);
+    const defaultFitMode = get().prefs.defaultFitMode ?? "balanced";
+    let project = await engineApi.createProject(name, direction, defaultFitMode);
     if (keepNames && !project.keepNamesInEnglish) {
       project = await engineApi.saveProject({ ...project, keepNamesInEnglish: true });
     }
@@ -1734,6 +1739,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (get().project) {
       get().applyProjectMutation((draft) => {
         draft.keepNamesInEnglish = keepNamesInEnglish;
+      }, false);
+    }
+  },
+
+  setDefaultFitMode: (defaultFitMode) => {
+    get().updatePrefs({ defaultFitMode });
+    if (get().project) {
+      get().applyProjectMutation((draft) => {
+        draft.defaultStyle = { ...draft.defaultStyle, fitMode: defaultFitMode };
       }, false);
     }
   },

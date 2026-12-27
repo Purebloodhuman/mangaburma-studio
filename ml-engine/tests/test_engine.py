@@ -959,3 +959,19 @@ async def test_retranslate_empty_manual_box_runs_local_ocr_for_cli(tmp_path: Pat
     assert updated.burmeseText == "ဒါက..."
     assert fake_translator.translate_batch.await_count == 1
 
+
+def test_default_fit_mode_persistence_and_legacy_fallback(tmp_path: Path):
+    from core.schemas import TextStyle
+
+    # Legacy TextStyle without fitMode defaults to "balanced"
+    legacy_style = TextStyle.model_validate({"fontFamily": "Noto Sans Myanmar", "fontSize": 20})
+    assert legacy_style.fitMode == "balanced"
+
+    store = ProjectStore(tmp_path / "projects_fitmode")
+    proj = store.create_project("Max Fill Chapter", default_fit_mode="max")
+    assert proj.defaultStyle.fitMode == "max"
+
+    reloaded = store.load_project(proj.id)
+    assert reloaded.defaultStyle.fitMode == "max"
+
+

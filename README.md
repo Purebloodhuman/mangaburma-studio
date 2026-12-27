@@ -4,13 +4,13 @@
 
 ## Download (Windows & macOS)
 Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
-- **Windows Installer:** `MangaBurma.Studio_0.2.2_x64-setup.exe`
-- **Windows Portable (No Install):** `MangaBurma-Studio-v0.2.2-windows-x64-portable.zip` (unzip & run)
-- **macOS (Apple Silicon):** `MangaBurma.Studio_0.2.2_aarch64.dmg`
+- **Windows Installer:** `MangaBurma.Studio_0.2.3_x64-setup.exe`
+- **Windows Portable (No Install):** `MangaBurma-Studio-v0.2.3-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `MangaBurma.Studio_0.2.3_aarch64.dmg`
 
 > Once installed (`v0.2.0+`), future releases download, verify via signed manifest, install, and restart automatically with the **1-click in-app auto-updater**.
 
-## Highlights (v0.2.2)
+## Highlights (v0.2.3)
 - **Local-First & Multi-Chapter Batch Queue:** Upload manga images, folders, or ZIP/CBZ chapters with automatic local workspace saving (`project.json`, `originals/`, `cleaned/`, `masks/`), chapter search & `All`/`Untranslated` filtering, and a **Multi-Chapter Batch Queue** supporting drag-and-drop ZIP/CBZ queuing, reorder (`↑`/`↓`), cover-page skipping, retry failed chapters, overall progress bar, and optional **Auto-Export** on completion.
 - **Signed 1-Click In-App Auto-Updater:** Checks GitHub Releases automatically on Home and in the Editor, and downloads, verifies, installs, and restarts in one click.
 - **Hybrid Local Vision + Cloud APIs + Local CLI Agents:**
@@ -20,7 +20,7 @@ Grab a ready-to-run build from the [Releases](../../releases) page — no Python
   - **Local CLI Agents (No API Key):** Reuse locally signed-in **Antigravity CLI (`agy`)**, **Codex CLI (`codex`)**, or **Claude Code (`claude`)** with visual context, automatic local crop OCR fallback for manually drawn boxes, model selection, and reasoning effort controls.
 - **Burmese (Myanmar Unicode) Typesetting & Proofreading Studio:**
   - Bundled offline Myanmar fonts (`Noto Sans Myanmar`, `Padauk`, `Noto Serif Myanmar`), **dynamic per-line Myanmar glyph clearance & two-pass stroke-then-fill rendering** (prevents `ြ`/`ရ`/`ီ`/`ု`/`ူ`/`ှ` vertical collisions and outline slicing), 1-click Burmese Style Presets (`Dialogue`, `Shout`, `Narration`, `Whisper`, `Dark Bubble`, `SFX Halo`) with active preset highlighting, buffered `x/y/w/h` inputs, and 1-click **Split / Merge Boxes**.
-  - Syllable-aware, **oval speech-bubble Burmese line wrapping** + consistent page-wide dialogue sizing with 1:1 WYSIWYG preview-to-export parity.
+  - Syllable-aware, **oval speech-bubble Burmese line wrapping** + 4-level **Bubble Fill (`Compact` / `Default` / `Large` / `Max Fill`)** auto-fit sizing (with live `Auto · XXpx` badge and fill-only Page/Chapter apply) with 1:1 WYSIWYG preview-to-export parity.
   - **Keep Character Names in English** toggle, **Shared Series Glossaries**, chapter-wide **Find & Replace (`Ctrl+H`)** with live chapter match count & `Prev`/`Next` cross-page stepping (`Enter`/`Shift+Enter`), compact click-to-edit OCR cards, QA issue flagging (`Issues Only` / `Next Issue`, auto-pinning selected clean bubbles & highlighting error boxes on canvas), and two-way canvas ↔ inspector scroll sync.
 - **Desktop Studio Ergonomics, Manual Clean Up & Accessibility:**
   - Responsive toolbar (`1024px+`), collapsible sidebars + drag-resizable Inspector (`280–520px`, persisted), **Zen Canvas (`Ctrl + \`)**, 8-handle box resizing (`N/S/E/W` + corners) with window-tracked drags & `Esc` cancel, and zoom-friendly Split Compare handle.

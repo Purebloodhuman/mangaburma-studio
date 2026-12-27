@@ -2,6 +2,7 @@ export type ReadingDirection = "rtl" | "ltr";
 export type TranslationTone = "colloquial" | "formal" | "action";
 export type PageStatus = "pending" | "processing" | "review" | "done" | "error";
 export type RegionType = "bubble" | "narration" | "floating" | "manual";
+export type AutoFitMode = "compact" | "balanced" | "large" | "max";
 export type DetectionScope = "bubbles_only" | "bubbles_and_margins" | "all_including_sfx";
 export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type VisionFallbackMode = "off" | "auto" | "always";
@@ -32,6 +33,7 @@ export interface TextStyle {
   fontFamily: string;
   fontSize: number;
   autoFit: boolean;
+  fitMode?: AutoFitMode;
   lineHeight: number;
   align: "left" | "center" | "right";
   color: string;
@@ -245,10 +247,38 @@ export const REASONING_LABELS: Record<ReasoningEffort, { label: string; hint: st
   max: { label: "Max", hint: "Maximum reasoning depth" },
 };
 
+export const AUTO_FIT_MODES: ReadonlyArray<{
+  id: AutoFitMode;
+  label: string;
+  hint: string;
+}> = [
+  {
+    id: "compact",
+    label: "Compact",
+    hint: "Extra margin with tighter uniform page sizing",
+  },
+  {
+    id: "balanced",
+    label: "Default",
+    hint: "Balanced manga look, consistent across neighboring bubbles",
+  },
+  {
+    id: "large",
+    label: "Large",
+    hint: "Noticeably bigger per box for easier reading",
+  },
+  {
+    id: "max",
+    label: "Max Fill",
+    hint: "Largest font size that fits each box independently",
+  },
+];
+
 export const DEFAULT_TEXT_STYLE: TextStyle = {
   fontFamily: "Noto Sans Myanmar",
   fontSize: 18,
   autoFit: true,
+  fitMode: "balanced",
   lineHeight: 1.5,
   align: "center",
   color: "#111111",

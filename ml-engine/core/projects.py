@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from core.config import PROJECTS_DIR
-from core.schemas import PageRecord, ProjectData, ProjectSummary
+from core.schemas import AutoFitMode, PageRecord, ProjectData, ProjectSummary
 
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -187,7 +187,12 @@ class ProjectStore:
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(_warm_one, project.pages))
 
-    def create_project(self, name: str, reading_direction: str = "rtl") -> ProjectData:
+    def create_project(
+        self,
+        name: str,
+        reading_direction: str = "rtl",
+        default_fit_mode: AutoFitMode = "balanced",
+    ) -> ProjectData:
         pid = uuid.uuid4().hex[:12]
         self.ensure_dirs(pid)
         ts = now_iso()
@@ -198,6 +203,7 @@ class ProjectStore:
             updatedAt=ts,
             readingDirection="ltr" if reading_direction == "ltr" else "rtl",
         )
+        data.defaultStyle.fitMode = default_fit_mode
         self.save_project(data)
         return data
 

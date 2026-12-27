@@ -16,6 +16,7 @@ from core.glossaries import glossary_store
 from core.model_manager import model_manager
 from core.projects import project_store
 from core.schemas import (
+    AutoFitMode,
     ExportConfig,
     GlossaryEntry,
     ManualCleanRegionRequest,
@@ -160,6 +161,7 @@ async def delete_model(model_id: str):
 class CreateProjectBody(BaseModel):
     name: str = "Untitled Chapter"
     readingDirection: str = "rtl"
+    defaultFitMode: AutoFitMode = "balanced"
 
 
 class ImportPathsBody(BaseModel):
@@ -216,7 +218,11 @@ async def list_projects():
 
 @app.post("/api/projects")
 async def create_project(body: CreateProjectBody):
-    proj = project_store.create_project(body.name, reading_direction=body.readingDirection)
+    proj = project_store.create_project(
+        body.name,
+        reading_direction=body.readingDirection,
+        default_fit_mode=body.defaultFitMode,
+    )
     return proj.model_dump()
 
 

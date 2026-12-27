@@ -125,9 +125,10 @@ export const BatchQueuePanel: React.FC = () => {
     const createdChapters: Array<{ id: string; name: string; pageCount: number }> = [];
     try {
       const keepNames = Boolean(useStudioStore.getState().prefs.keepNamesInEnglish);
+      const defaultFitMode = useStudioStore.getState().prefs.defaultFitMode ?? "balanced";
       for (const file of arr) {
         const title = file.name.replace(/\.(zip|cbz)$/i, "") || "Manga Chapter";
-        let created = await engineApi.createProject(title, "rtl");
+        let created = await engineApi.createProject(title, "rtl", defaultFitMode);
         if (keepNames && !created.keepNamesInEnglish) {
           created = await engineApi.saveProject({ ...created, keepNamesInEnglish: true });
         }
@@ -164,9 +165,10 @@ export const BatchQueuePanel: React.FC = () => {
     const createdChapters: Array<{ id: string; name: string; pageCount: number }> = [];
     try {
       const keepNames = Boolean(useStudioStore.getState().prefs.keepNamesInEnglish);
+      const defaultFitMode = useStudioStore.getState().prefs.defaultFitMode ?? "balanced";
       for (const folder of folders) {
         const title = folder.split(/[\\/]/).pop() || "Manga Chapter";
-        let created = await engineApi.createProject(title, "rtl");
+        let created = await engineApi.createProject(title, "rtl", defaultFitMode);
         if (keepNames && !created.keepNamesInEnglish) {
           created = await engineApi.saveProject({ ...created, keepNamesInEnglish: true });
         }
@@ -203,10 +205,11 @@ export const BatchQueuePanel: React.FC = () => {
       const createdChapters: Array<{ id: string; name: string; pageCount: number }> = [];
       try {
         const keepNames = Boolean(useStudioStore.getState().prefs.keepNamesInEnglish);
+        const defaultFitMode = useStudioStore.getState().prefs.defaultFitMode ?? "balanced";
         for (const p of paths) {
           const base = p.split(/[\\/]/).pop() || "Manga Chapter";
           const title = base.replace(/\.(zip|cbz)$/i, "");
-          let created = await engineApi.createProject(title, "rtl");
+          let created = await engineApi.createProject(title, "rtl", defaultFitMode);
           if (keepNames && !created.keepNamesInEnglish) {
             created = await engineApi.saveProject({ ...created, keepNamesInEnglish: true });
           }

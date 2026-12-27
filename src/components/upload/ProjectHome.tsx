@@ -125,7 +125,8 @@ export const ProjectHome: React.FC = () => {
     setBusy(true);
     let createdId: string | null = null;
     try {
-      let created = await engineApi.createProject(title, direction);
+      const defaultFitMode = useStudioStore.getState().prefs.defaultFitMode ?? "balanced";
+      let created = await engineApi.createProject(title, direction, defaultFitMode);
       createdId = created.id;
       if (useStudioStore.getState().prefs.keepNamesInEnglish && !created.keepNamesInEnglish) {
         created = await engineApi.saveProject({ ...created, keepNamesInEnglish: true });

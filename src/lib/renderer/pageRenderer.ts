@@ -37,43 +37,104 @@ export function layoutRegionText(
   pageBaseFontSize?: number
 ): FittedTextLayout {
   const basePad = Math.max(2, style.padding ?? 6);
+  const fitMode = style.fitMode ?? "balanced";
   // OCR/detector boxes already sit inside the bubble borders, so keep auto-fit inset
-  // modest (capped in px) so large bubbles don't lose 15-20% of usable width.
-  const padX = style.autoFit
-    ? regionType === "bubble"
-      ? Math.max(basePad, Math.min(20, Math.round(box.w * 0.04)))
-      : Math.max(basePad, Math.min(12, Math.round(Math.min(box.w, box.h) * 0.025)))
-    : basePad;
-  const padY = style.autoFit
-    ? regionType === "bubble"
-      ? Math.max(basePad, Math.min(18, Math.round(box.h * 0.035)))
-      : Math.max(basePad, Math.min(12, Math.round(Math.min(box.w, box.h) * 0.025)))
-    : basePad;
+  // modest (capped in px) and scaled by the chosen Bubble Fill mode.
+  let padX = basePad;
+  let padY = basePad;
+  if (style.autoFit) {
+    if (fitMode === "compact") {
+      padX =
+        regionType === "bubble"
+          ? Math.max(basePad, Math.min(26, Math.round(box.w * 0.07)))
+          : Math.max(basePad, Math.min(16, Math.round(Math.min(box.w, box.h) * 0.045)));
+      padY =
+        regionType === "bubble"
+          ? Math.max(basePad, Math.min(24, Math.round(box.h * 0.065)))
+          : Math.max(basePad, Math.min(16, Math.round(Math.min(box.w, box.h) * 0.045)));
+    } else if (fitMode === "large") {
+      padX =
+        regionType === "bubble"
+          ? Math.max(Math.min(basePad, 5), Math.min(12, Math.round(box.w * 0.025)))
+          : Math.max(Math.min(basePad, 4), Math.min(8, Math.round(Math.min(box.w, box.h) * 0.015)));
+      padY =
+        regionType === "bubble"
+          ? Math.max(Math.min(basePad, 5), Math.min(10, Math.round(box.h * 0.02)))
+          : Math.max(Math.min(basePad, 4), Math.min(8, Math.round(Math.min(box.w, box.h) * 0.015)));
+    } else if (fitMode === "max") {
+      padX =
+        regionType === "bubble"
+          ? Math.max(2, Math.min(basePad, 4, Math.round(box.w * 0.015)))
+          : Math.max(2, Math.min(basePad, 3));
+      padY =
+        regionType === "bubble"
+          ? Math.max(2, Math.min(basePad, 4, Math.round(box.h * 0.012)))
+          : Math.max(2, Math.min(basePad, 3));
+    } else {
+      padX =
+        regionType === "bubble"
+          ? Math.max(basePad, Math.min(20, Math.round(box.w * 0.04)))
+          : Math.max(basePad, Math.min(12, Math.round(Math.min(box.w, box.h) * 0.025)));
+      padY =
+        regionType === "bubble"
+          ? Math.max(basePad, Math.min(18, Math.round(box.h * 0.035)))
+          : Math.max(basePad, Math.min(12, Math.round(Math.min(box.w, box.h) * 0.025)));
+    }
+  }
 
   const innerW = Math.max(24, Math.round(box.w - padX * 2));
   const innerH = Math.max(20, Math.round(box.h - padY * 2));
   const lineRatio = Math.max(1.2, Math.min(2.0, style.lineHeight || 1.5));
 
   // Keep auto-fit font sizes visually proportional to page width AND gently harmonized
-  // with neighboring bubbles without starving spacious or dramatic speech bubbles.
+  // with neighboring bubbles according to the chosen Bubble Fill mode (max bypasses cap).
   const refPageW = pageWidth && pageWidth > 0 ? pageWidth : 1600;
   let maxByType =
-    regionType === "bubble"
+    fitMode === "compact"
+      ? regionType === "bubble"
+        ? Math.round(Math.max(28, Math.min(140, refPageW * 0.032)))
+        : Math.round(Math.max(24, Math.min(120, refPageW * 0.027)))
+      : fitMode === "large"
+      ? regionType === "bubble"
+        ? Math.round(Math.max(42, Math.min(200, refPageW * 0.056)))
+        : Math.round(Math.max(38, Math.min(180, refPageW * 0.048)))
+      : fitMode === "max"
+      ? regionType === "bubble"
+        ? Math.round(Math.max(72, Math.min(240, refPageW * 0.14)))
+        : Math.round(Math.max(64, Math.min(240, refPageW * 0.12)))
+      : regionType === "bubble"
       ? Math.round(Math.max(34, Math.min(168, refPageW * 0.038)))
       : regionType === "narration"
       ? Math.round(Math.max(30, Math.min(144, refPageW * 0.032)))
       : Math.round(Math.max(30, Math.min(144, refPageW * 0.032)));
 
-  if (pageBaseFontSize && pageBaseFontSize > 0) {
+  if (fitMode !== "max" && pageBaseFontSize && pageBaseFontSize > 0) {
     const isShout = text.includes("!") && text.length <= 32;
     const isVerySpacious = box.w * box.h > refPageW * refPageW * 0.035;
-    const factor = isShout
-      ? 1.55
-      : isVerySpacious
-      ? 1.45
-      : regionType === "bubble"
-      ? 1.28
-      : 1.32;
+    const factor =
+      fitMode === "compact"
+        ? isShout
+          ? 1.3
+          : isVerySpacious
+          ? 1.25
+          : regionType === "bubble"
+          ? 1.12
+          : 1.15
+        : fitMode === "large"
+        ? isShout
+          ? 1.95
+          : isVerySpacious
+          ? 1.85
+          : regionType === "bubble"
+          ? 1.65
+          : 1.7
+        : isShout
+        ? 1.55
+        : isVerySpacious
+        ? 1.45
+        : regionType === "bubble"
+        ? 1.28
+        : 1.32;
     const uniformCap = Math.round(pageBaseFontSize * factor);
     maxByType = Math.max(18, Math.min(maxByType, uniformCap));
   }
@@ -81,7 +142,7 @@ export function layoutRegionText(
   const useOvalWrap =
     regionType === "bubble" && style.align === "center" && Math.abs(style.rotation || 0) <= 45;
 
-  const cacheKey = `${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|${lineRatio.toFixed(2)}|S${(style.strokeWidth || 0).toFixed(1)}`;
+  const cacheKey = `${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|F${fitMode}|${lineRatio.toFixed(2)}|S${(style.strokeWidth || 0).toFixed(1)}`;
   const cached = layoutCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -142,7 +203,29 @@ export function layoutRegionText(
     best = measureAt(Math.max(10, Math.min(240, style.fontSize || 18)));
   } else {
     const isFloating = regionType === "floating";
-    const boxRatio = isFloating && text.length <= 16 ? 0.44 : 0.54;
+    const boxRatio =
+      fitMode === "compact"
+        ? isFloating && text.length <= 16
+          ? 0.36
+          : 0.44
+        : fitMode === "large"
+        ? isFloating && text.length <= 16
+          ? 0.58
+          : 0.7
+        : fitMode === "max"
+        ? 0.9
+        : isFloating && text.length <= 16
+        ? 0.44
+        : 0.54;
+    const heightLimit =
+      fitMode === "compact"
+        ? innerH * 0.88
+        : fitMode === "large"
+        ? innerH * 0.97
+        : fitMode === "max"
+        ? innerH * 0.99
+        : innerH * 0.96;
+    const widthLimit = fitMode === "compact" ? innerW * 0.96 : innerW * 1.0;
     let lo = 11;
     let hi = Math.max(14, Math.min(maxByType, Math.round(Math.min(innerW, innerH) * boxRatio)));
     best = measureAt(lo);
@@ -154,7 +237,7 @@ export function layoutRegionText(
         (acc, ln) => Math.max(acc, ctx.measureText(ln).width),
         0
       );
-      if (layout.totalHeight <= innerH * 0.96 && maxLineW <= innerW * 1.0) {
+      if (layout.totalHeight <= heightLimit && maxLineW <= widthLimit) {
         best = layout;
         lo = mid + 1;
       } else {
@@ -198,7 +281,7 @@ export function computePageDialogueFontSize(
     candidates
       .map(
         (r) =>
-          `${Math.round(r.box.w)}x${Math.round(r.box.h)}:${r.burmeseText.trim().length}:${r.style.fontFamily}:${r.style.bold ? 1 : 0}`
+          `${Math.round(r.box.w)}x${Math.round(r.box.h)}:${r.burmeseText.trim().length}:${r.style.fontFamily}:${r.style.bold ? 1 : 0}:${r.style.fitMode ?? "balanced"}`
       )
       .join(";");
   if (pageBaseFontCache.has(cacheKey)) {
@@ -343,6 +426,57 @@ export function drawTextRegion(
   }
 
   ctx.restore();
+}
+
+let measureCanvasCtx: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * Compute the live rendered font size (px) for a region so UI badges match the canvas 1:1.
+ */
+export function measureRegionDisplayFontSize(
+  region: TextRegion,
+  pageWidth?: number,
+  pageRegions?: TextRegion[]
+): number {
+  const text = (region.burmeseText || "").trim();
+  if (!region.style.autoFit || !text) {
+    return region.style.fontSize || 18;
+  }
+  if (typeof document === "undefined") {
+    return region.style.fontSize || 18;
+  }
+  if (measureCanvasCtx === undefined) {
+    measureCanvasCtx = document.createElement("canvas").getContext("2d");
+  }
+  const ctx = measureCanvasCtx;
+  if (!ctx) {
+    return region.style.fontSize || 18;
+  }
+
+  const { box, style } = region;
+  const rotDeg = style.rotation || 0;
+  const normMod = Math.abs(((rotDeg % 180) + 180) % 180);
+  const isQuarterTurn = normMod > 45 && normMod < 135;
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  const drawBox: BoundingBox = isQuarterTurn
+    ? { x: cx - box.h / 2, y: cy - box.w / 2, w: box.h, h: box.w }
+    : box;
+
+  const pageBaseFontSize =
+    (style.fitMode ?? "balanced") !== "max" && pageRegions
+      ? computePageDialogueFontSize(ctx, pageRegions, pageWidth)
+      : undefined;
+
+  return layoutRegionText(
+    ctx,
+    text,
+    drawBox,
+    style,
+    region.regionType,
+    pageWidth,
+    pageBaseFontSize
+  ).fontSize;
 }
 
 export async function ensureFontsLoaded(): Promise<void> {

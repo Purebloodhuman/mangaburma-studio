@@ -8,6 +8,7 @@ ReadingDirection = Literal["rtl", "ltr"]
 TranslationTone = Literal["colloquial", "formal", "action"]
 PageStatus = Literal["pending", "processing", "review", "done", "error"]
 RegionType = Literal["bubble", "narration", "floating", "manual"]
+AutoFitMode = Literal["compact", "balanced", "large", "max"]
 DetectionScope = Literal["bubbles_only", "bubbles_and_margins", "all_including_sfx"]
 ReasoningEffort = Literal["default", "off", "low", "medium", "high", "xhigh", "max"]
 VisionFallbackMode = Literal["off", "auto", "always"]
@@ -35,6 +36,7 @@ class TextStyle(BaseModel):
     fontFamily: str = "Noto Sans Myanmar"
     fontSize: int = 18
     autoFit: bool = True
+    fitMode: AutoFitMode = "balanced"
     lineHeight: float = 1.45
     align: Literal["left", "center", "right"] = "center"
     color: str = "#111111"
