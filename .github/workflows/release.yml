@@ -212,9 +212,10 @@ jobs:
       - name: Generate & Upload latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${{ github.ref_name }}"
-          VERSION="${TAG#v}"
+          export TAG="${{ github.ref_name }}"
+          export VERSION="${TAG#v}"
           mkdir -p sigs
           gh release view "$TAG" --json assets > release_assets.json
           gh release download "$TAG" -p "*.sig" -D sigs --clobber || true
