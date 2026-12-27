@@ -4,13 +4,13 @@
 
 ## Download (Windows & macOS)
 Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
-- **Windows Installer:** `MangaBurma.Studio_0.2.1_x64-setup.exe`
-- **Windows Portable (No Install):** `MangaBurma-Studio-v0.2.1-windows-x64-portable.zip` (unzip & run)
-- **macOS (Apple Silicon):** `MangaBurma.Studio_0.2.1_aarch64.dmg`
+- **Windows Installer:** `MangaBurma.Studio_0.2.2_x64-setup.exe`
+- **Windows Portable (No Install):** `MangaBurma-Studio-v0.2.2-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `MangaBurma.Studio_0.2.2_aarch64.dmg`
 
 > Once installed (`v0.2.0+`), future releases download, verify via signed manifest, install, and restart automatically with the **1-click in-app auto-updater**.
 
-## Highlights (v0.2.1)
+## Highlights (v0.2.2)
 - **Local-First & Multi-Chapter Batch Queue:** Upload manga images, folders, or ZIP/CBZ chapters with automatic local workspace saving (`project.json`, `originals/`, `cleaned/`, `masks/`), chapter search & `All`/`Untranslated` filtering, and a **Multi-Chapter Batch Queue** supporting drag-and-drop ZIP/CBZ queuing, reorder (`↑`/`↓`), cover-page skipping, retry failed chapters, overall progress bar, and optional **Auto-Export** on completion.
 - **Signed 1-Click In-App Auto-Updater:** Checks GitHub Releases automatically on Home and in the Editor, and downloads, verifies, installs, and restarts in one click.
 - **Hybrid Local Vision + Cloud APIs + Local CLI Agents:**

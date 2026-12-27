@@ -132,6 +132,11 @@ export async function checkNativeUpdate() {
   return check();
 }
 
+export async function stopEngineForUpdate(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("stop_engine_for_update");
+}
+
 export async function relaunchApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   const { relaunch } = await import("@tauri-apps/plugin-process");

@@ -9,6 +9,7 @@ import {
   isTauriRuntime,
   listSavedKeyProviders,
   relaunchApp,
+  stopEngineForUpdate,
 } from "@/services/tauri";
 import type {
   AppUpdateProgress,
@@ -38,7 +39,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
 const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.2.1";
+export const APP_VERSION = "0.2.2";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -747,6 +748,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (pendingNativeUpdate && isTauriRuntime()) {
       let downloaded = 0;
       let total = 0;
+      let stoppedEngine = false;
       set({
         updateProgress: {
           phase: "downloading",
@@ -757,7 +759,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         },
       });
       try {
-        await pendingNativeUpdate.downloadAndInstall((event) => {
+        await pendingNativeUpdate.download((event) => {
           if (event.event === "Started") {
             total = Number(event.data.contentLength || 0);
             downloaded = 0;
@@ -796,6 +798,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         });
         set({
           updateProgress: {
+            phase: "installing",
+            percent: 100,
+            downloadedBytes: total || downloaded,
+            totalBytes: total || downloaded,
+            error: null,
+          },
+        });
+        await get().flushPendingSave().catch(() => {});
+        await stopEngineForUpdate().catch(() => {});
+        stoppedEngine = true;
+        await pendingNativeUpdate.install();
+        set({
+          updateProgress: {
             phase: "ready",
             percent: 100,
             downloadedBytes: total || downloaded,
@@ -806,6 +821,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         get().showToast("Update installed! Restarting MangaBurma Studio...", "success");
         await relaunchApp();
       } catch (err) {
+        if (stoppedEngine) {
+          void getEngineInfo()
+            .then((info) => engineApi.configure(info))
+            .catch(() => {});
+        }
         const msg = err instanceof Error ? err.message : String(err);
         set({
           updateProgress: {

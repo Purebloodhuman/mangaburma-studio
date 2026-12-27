@@ -30,6 +30,16 @@ async fn get_engine_info(app: tauri::AppHandle) -> Result<EngineInfo, String> {
 }
 
 #[tauri::command]
+async fn stop_engine_for_update(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SidecarManager>();
+        state.stop_for_update();
+    })
+    .await
+    .map_err(|e| format!("Sidecar stop task failed: {e}"))
+}
+
+#[tauri::command]
 fn reveal_path(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
     if !target.exists() {
@@ -107,6 +117,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_info,
+            stop_engine_for_update,
             reveal_path,
             keychain::save_api_key,
             keychain::get_api_key,

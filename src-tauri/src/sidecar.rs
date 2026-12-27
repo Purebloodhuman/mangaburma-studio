@@ -26,10 +26,73 @@ pub struct EngineInfo {
     pub ready: bool,
 }
 
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct JobGuard(HANDLE);
+
+    unsafe impl Send for JobGuard {}
+
+    impl JobGuard {
+        pub fn create_and_assign(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(ptr::null(), ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                let assigned = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                if assigned == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct SidecarState {
     child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    job: Option<win_job::JobGuard>,
     info: Option<EngineInfo>,
-    stopping: bool,
+    shutting_down: bool,
+    updating: bool,
+}
+
+impl SidecarState {
+    fn is_blocked(&self) -> bool {
+        self.shutting_down || self.updating
+    }
 }
 
 pub struct SidecarManager {
@@ -42,8 +105,11 @@ impl SidecarManager {
         Self {
             state: Mutex::new(SidecarState {
                 child: None,
+                #[cfg(target_os = "windows")]
+                job: None,
                 info: None,
-                stopping: false,
+                shutting_down: false,
+                updating: false,
             }),
             start_lock: Mutex::new(()),
         }
@@ -60,15 +126,23 @@ impl SidecarManager {
                 .state
                 .lock()
                 .map_err(|_| "Sidecar state lock poisoned".to_string())?;
-            if st.stopping {
+            if st.is_blocked() {
                 return Err("Application is shutting down".to_string());
             }
             if let Some(child) = st.child.as_mut() {
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     st.child = None;
+                    #[cfg(target_os = "windows")]
+                    {
+                        st.job = None;
+                    }
                     st.info = None;
                 }
             } else {
+                #[cfg(target_os = "windows")]
+                {
+                    st.job = None;
+                }
                 st.info = None;
             }
             if let (Some(existing), true) = (st.info.as_ref(), st.child.is_some()) {
@@ -152,17 +226,26 @@ impl SidecarManager {
             .spawn()
             .map_err(|e| format!("Failed to launch ML engine sidecar: {e}"))?;
 
+        #[cfg(target_os = "windows")]
+        let job = win_job::JobGuard::create_and_assign(&child);
+
         {
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| "Sidecar state lock poisoned".to_string())?;
-            if st.stopping {
+            if st.is_blocked() {
                 drop(st);
+                #[cfg(target_os = "windows")]
+                drop(job);
                 kill_child_tree(&mut child);
                 return Err("Application is shutting down".to_string());
             }
             st.child = Some(child);
+            #[cfg(target_os = "windows")]
+            {
+                st.job = job;
+            }
         }
 
         let ready = wait_for_port(&self.state, port, Duration::from_secs(35));
@@ -176,13 +259,19 @@ impl SidecarManager {
         };
 
         let mut maybe_kill: Option<Child> = None;
+        #[cfg(target_os = "windows")]
+        let mut maybe_job: Option<win_job::JobGuard> = None;
         let result = {
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| "Sidecar state lock poisoned".to_string())?;
-            if !ready || st.stopping || st.child.is_none() {
+            if !ready || st.is_blocked() || st.child.is_none() {
                 maybe_kill = st.child.take();
+                #[cfg(target_os = "windows")]
+                {
+                    maybe_job = st.job.take();
+                }
                 st.info = None;
                 Err(format!(
                     "ML engine sidecar exited or failed to bind 127.0.0.1:{port} within 35s"
@@ -192,6 +281,8 @@ impl SidecarManager {
                 Ok(info)
             }
         };
+        #[cfg(target_os = "windows")]
+        drop(maybe_job);
         if let Some(mut c) = maybe_kill {
             kill_child_tree(&mut c);
         }
@@ -200,19 +291,27 @@ impl SidecarManager {
 
     pub fn get_info(&self) -> Option<EngineInfo> {
         let mut st = self.state.lock().ok()?;
-        if st.stopping {
+        if st.is_blocked() {
             return None;
         }
         match st.child.as_mut() {
             Some(child) => {
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     st.child = None;
+                    #[cfg(target_os = "windows")]
+                    {
+                        st.job = None;
+                    }
                     st.info = None;
                     return None;
                 }
                 st.info.clone()
             }
             None => {
+                #[cfg(target_os = "windows")]
+                {
+                    st.job = None;
+                }
                 st.info = None;
                 None
             }
@@ -220,15 +319,81 @@ impl SidecarManager {
     }
 
     pub fn stop(&self) {
+        #[cfg(target_os = "windows")]
+        let (maybe_child, maybe_job) = if let Ok(mut st) = self.state.lock() {
+            st.shutting_down = true;
+            st.info = None;
+            (st.child.take(), st.job.take())
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "windows"))]
         let maybe_child = if let Ok(mut st) = self.state.lock() {
-            st.stopping = true;
+            st.shutting_down = true;
             st.info = None;
             st.child.take()
         } else {
             None
         };
+        #[cfg(target_os = "windows")]
+        drop(maybe_job);
         if let Some(mut child) = maybe_child {
             kill_child_tree(&mut child);
+        }
+    }
+
+    pub fn stop_for_update(&self) {
+        #[cfg(target_os = "windows")]
+        let (maybe_child, maybe_job) = if let Ok(mut st) = self.state.lock() {
+            if st.shutting_down {
+                return;
+            }
+            st.updating = true;
+            st.info = None;
+            (st.child.take(), st.job.take())
+        } else {
+            return;
+        };
+        #[cfg(not(target_os = "windows"))]
+        let maybe_child = if let Ok(mut st) = self.state.lock() {
+            if st.shutting_down {
+                return;
+            }
+            st.updating = true;
+            st.info = None;
+            st.child.take()
+        } else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        drop(maybe_job);
+        if let Some(mut child) = maybe_child {
+            kill_child_tree(&mut child);
+        }
+
+        // Wait for any concurrent start() that aborted on is_blocked() to finish.
+        if let Ok(_guard_start) = self.start_lock.lock() {
+            #[cfg(target_os = "windows")]
+            let (stray_child, stray_job) = if let Ok(mut st) = self.state.lock() {
+                st.info = None;
+                st.updating = false;
+                (st.child.take(), st.job.take())
+            } else {
+                (None, None)
+            };
+            #[cfg(not(target_os = "windows"))]
+            let stray_child = if let Ok(mut st) = self.state.lock() {
+                st.info = None;
+                st.updating = false;
+                st.child.take()
+            } else {
+                None
+            };
+            #[cfg(target_os = "windows")]
+            drop(stray_job);
+            if let Some(mut child) = stray_child {
+                kill_child_tree(&mut child);
+            }
         }
     }
 }
@@ -304,7 +469,7 @@ fn wait_for_port(state: &Mutex<SidecarState>, port: u16, timeout: Duration) -> b
             let Ok(mut st) = state.lock() else {
                 return false;
             };
-            if st.stopping {
+            if st.is_blocked() {
                 return false;
             }
             match st.child.as_mut() {
@@ -320,7 +485,7 @@ fn wait_for_port(state: &Mutex<SidecarState>, port: u16, timeout: Duration) -> b
             let Ok(mut st) = state.lock() else {
                 return false;
             };
-            return !st.stopping
+            return !st.is_blocked()
                 && matches!(st.child.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
         }
         thread::sleep(Duration::from_millis(150));
@@ -400,5 +565,40 @@ fn resolve_python_binary(ml_dir: &Path) -> PathBuf {
     #[cfg(not(target_os = "windows"))]
     {
         PathBuf::from("python3")
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_guard_terminates_child_on_drop() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "ping -n 10 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("failed to spawn test child");
+
+        let guard = win_job::JobGuard::create_and_assign(&child);
+        assert!(guard.is_some(), "expected JobGuard to assign child process");
+
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(exited, "expected child to exit within 2s after JobGuard drop");
     }
 }
