@@ -3,20 +3,23 @@ import {
   ArrowRight,
   ArrowSquareOut,
   BookOpenText,
+  Check,
   Cpu,
   DownloadSimple,
   FileArchive,
   FolderOpen,
   GearSix,
   Images,
+  ListPlus,
   Moon,
   Sparkle,
+  SpinnerGap,
   Sun,
   TerminalWindow,
   Trash,
   UploadSimple,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { BatchQueuePanel } from "@/components/upload/BatchQueuePanel";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickFolderNative, pickMangaFilesNative } from "@/services/tauri";
 import { APP_VERSION, useStudioStore } from "@/stores/useStudioStore";
@@ -36,9 +39,14 @@ export const ProjectHome: React.FC = () => {
     models,
     recentProjects,
     updateInfo,
+    updateProgress,
+    batchQueue,
     toggleTheme,
     openProject,
     deleteProject,
+    enqueueChapters,
+    removeFromBatchQueue,
+    installAppUpdate,
     setSettingsOpen,
     showToast,
   } = useStudioStore();
@@ -166,18 +174,35 @@ export const ProjectHome: React.FC = () => {
           {updateInfo && (
             <button
               type="button"
-              onClick={() => {
-                if (isTauriRuntime()) {
-                  void openUrl(updateInfo.url).catch(() => window.open(updateInfo.url, "_blank"));
-                } else {
-                  window.open(updateInfo.url, "_blank", "noopener,noreferrer");
-                }
-              }}
-              title={`New version v${updateInfo.version} available on GitHub Releases`}
-              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] hover:opacity-90 font-semibold cursor-pointer transition-opacity whitespace-nowrap"
+              disabled={
+                updateProgress.phase === "downloading" ||
+                updateProgress.phase === "installing"
+              }
+              onClick={() => void installAppUpdate()}
+              title={
+                updateInfo.nativeReady
+                  ? `1-click download, install & restart to v${updateInfo.version}`
+                  : `New version v${updateInfo.version} available on GitHub Releases`
+              }
+              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] hover:opacity-90 font-semibold cursor-pointer disabled:opacity-70 transition-opacity whitespace-nowrap"
             >
-              <span>Update v{updateInfo.version}</span>
-              <ArrowSquareOut size={13} aria-hidden="true" />
+              {(updateProgress.phase === "downloading" ||
+                updateProgress.phase === "installing") && (
+                <SpinnerGap size={13} className="animate-spin" aria-hidden="true" />
+              )}
+              <span>
+                {updateProgress.phase === "downloading"
+                  ? `Updating ${updateProgress.percent}%`
+                  : updateProgress.phase === "installing"
+                  ? "Installing..."
+                  : updateInfo.nativeReady
+                  ? `Install v${updateInfo.version}`
+                  : `Update v${updateInfo.version}`}
+              </span>
+              {!updateInfo.nativeReady &&
+                updateProgress.phase === "idle" && (
+                  <ArrowSquareOut size={13} aria-hidden="true" />
+                )}
             </button>
           )}
           {health && (
@@ -427,13 +452,39 @@ export const ProjectHome: React.FC = () => {
             )}
           </section>
 
+          {/* Multi-Chapter Batch Queue */}
+          <BatchQueuePanel />
+
           {/* Recent Projects */}
           <section>
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <h3 className="text-sm font-heading font-semibold flex items-center gap-2">
                 <FileArchive size={16} className="studio-muted" aria-hidden="true" />
                 <span>Recent Local Chapters ({recentProjects.length})</span>
               </h3>
+              {recentProjects.some((p) => p.translatedCount < p.pageCount) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pending = recentProjects
+                      .filter((p) => p.translatedCount < p.pageCount)
+                      .map((p) => ({
+                        id: p.id,
+                        name: p.name,
+                        pageCount: p.pageCount,
+                      }));
+                    enqueueChapters(pending);
+                    showToast(`Queued ${pending.length} untranslated chapter(s).`, "info");
+                    document
+                      .getElementById("batch-queue-panel")
+                      ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors whitespace-nowrap"
+                >
+                  <ListPlus size={14} className="text-[var(--color-brand)]" aria-hidden="true" />
+                  <span>Queue Untranslated</span>
+                </button>
+              )}
             </div>
 
             {recentProjects.length === 0 ? (
@@ -506,14 +557,66 @@ export const ProjectHome: React.FC = () => {
                           </div>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => void deleteProject(proj.id)}
-                          aria-label={`Delete project ${proj.name}`}
-                          className="p-1.5 rounded-md studio-muted hover:text-red-500 hover:bg-red-500/10 cursor-pointer transition-colors shrink-0"
-                        >
-                          <Trash size={15} aria-hidden="true" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {(() => {
+                            const queuedItem = batchQueue.items.find(
+                              (it) => it.projectId === proj.id
+                            );
+                            const isActive =
+                              queuedItem?.status === "translating" ||
+                              queuedItem?.status === "exporting";
+                            return (
+                              <button
+                                type="button"
+                                disabled={isActive}
+                                onClick={() => {
+                                  if (queuedItem) {
+                                    removeFromBatchQueue(proj.id);
+                                  } else {
+                                    enqueueChapters([
+                                      {
+                                        id: proj.id,
+                                        name: proj.name,
+                                        pageCount: proj.pageCount,
+                                      },
+                                    ]);
+                                  }
+                                }}
+                                title={
+                                  queuedItem
+                                    ? "Remove from Multi-Chapter Batch Queue"
+                                    : "Add chapter to Multi-Chapter Batch Queue"
+                                }
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
+                                  queuedItem
+                                    ? "border-[var(--color-brand)]/50 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]"
+                                    : "studio-surface studio-muted hover:text-[var(--color-foreground)] hover:border-[var(--color-border-strong)]"
+                                }`}
+                              >
+                                {queuedItem ? (
+                                  <>
+                                    <Check size={12} weight="bold" aria-hidden="true" />
+                                    <span>Queued</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ListPlus size={12} aria-hidden="true" />
+                                    <span>Queue</span>
+                                  </>
+                                )}
+                              </button>
+                            );
+                          })()}
+
+                          <button
+                            type="button"
+                            onClick={() => void deleteProject(proj.id)}
+                            aria-label={`Delete project ${proj.name}`}
+                            className="p-1.5 rounded-md studio-muted hover:text-red-500 hover:bg-red-500/10 cursor-pointer transition-colors shrink-0"
+                          >
+                            <Trash size={15} aria-hidden="true" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );

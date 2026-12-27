@@ -11,11 +11,11 @@ import {
   Lightning,
   Moon,
   Plus,
+  SpinnerGap,
   StopCircle,
   Sun,
   Translate,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickMangaFilesNative } from "@/services/tauri";
 import { useStudioStore } from "@/stores/useStudioStore";
@@ -54,6 +54,10 @@ export const TopToolbar: React.FC = () => {
   const setExportOpen = useStudioStore((s) => s.setExportOpen);
   const setShortcutsOpen = useStudioStore((s) => s.setShortcutsOpen);
   const updateInfo = useStudioStore((s) => s.updateInfo);
+  const updateProgress = useStudioStore((s) => s.updateProgress);
+  const installAppUpdate = useStudioStore((s) => s.installAppUpdate);
+  const batchQueue = useStudioStore((s) => s.batchQueue);
+  const cancelBatchQueue = useStudioStore((s) => s.cancelBatchQueue);
   const showToast = useStudioStore((s) => s.showToast);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -298,23 +302,58 @@ export const TopToolbar: React.FC = () => {
         )}
       </div>
 
-      {/* Right: Update + Shortcuts + Theme + Settings + Export */}
+      {/* Right: Queue Status + Update + Shortcuts + Theme + Settings + Export */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {batchQueue.running && (
+          <div className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] text-[11px] font-semibold whitespace-nowrap">
+            <SpinnerGap size={12} className="animate-spin" aria-hidden="true" />
+            <span>
+              Queue {batchQueue.items.filter((i) => i.status === "done").length}/
+              {batchQueue.items.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => void cancelBatchQueue()}
+              aria-label="Stop batch queue"
+              title="Stop Batch Queue"
+              className="hover:text-red-400 cursor-pointer ml-0.5"
+            >
+              <StopCircle size={13} weight="fill" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {updateInfo && (
           <button
             type="button"
-            onClick={() => {
-              if (isTauriRuntime()) {
-                void openUrl(updateInfo.url).catch(() => window.open(updateInfo.url, "_blank"));
-              } else {
-                window.open(updateInfo.url, "_blank", "noopener,noreferrer");
-              }
-            }}
-            title={`New version v${updateInfo.version} available on GitHub Releases`}
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] hover:opacity-90 text-[11px] font-semibold cursor-pointer transition-opacity whitespace-nowrap"
+            disabled={
+              updateProgress.phase === "downloading" ||
+              updateProgress.phase === "installing"
+            }
+            onClick={() => void installAppUpdate()}
+            title={
+              updateInfo.nativeReady
+                ? `1-click download, install & restart to v${updateInfo.version}`
+                : `New version v${updateInfo.version} available on GitHub Releases`
+            }
+            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border border-[var(--color-brand)]/60 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] hover:opacity-90 text-[11px] font-semibold cursor-pointer disabled:opacity-70 transition-opacity whitespace-nowrap"
           >
-            <span>v{updateInfo.version}</span>
-            <ArrowSquareOut size={12} aria-hidden="true" />
+            {(updateProgress.phase === "downloading" ||
+              updateProgress.phase === "installing") && (
+              <SpinnerGap size={12} className="animate-spin" aria-hidden="true" />
+            )}
+            <span>
+              {updateProgress.phase === "downloading"
+                ? `${updateProgress.percent}%`
+                : updateProgress.phase === "installing"
+                ? "Installing..."
+                : updateInfo.nativeReady
+                ? `Install v${updateInfo.version}`
+                : `v${updateInfo.version}`}
+            </span>
+            {!updateInfo.nativeReady && updateProgress.phase === "idle" && (
+              <ArrowSquareOut size={12} aria-hidden="true" />
+            )}
           </button>
         )}
 

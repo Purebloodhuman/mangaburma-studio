@@ -48,7 +48,9 @@ export const SettingsModal: React.FC = () => {
     updatePrefs,
     buildActiveTranslatorConfig,
     updateInfo,
+    updateProgress,
     checkForUpdates,
+    installAppUpdate,
     showToast,
   } = useStudioStore();
   const effectiveKeepNames = useStudioStore((s) =>
@@ -939,63 +941,121 @@ export const SettingsModal: React.FC = () => {
         {/* TAB 3: General & Shortcuts */}
         {settingsTab === "general" && (
           <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
-            <div className="rounded-xl border studio-surface p-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="font-heading font-bold flex items-center gap-2">
-                  <span>MangaBurma Studio</span>
-                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border studio-card studio-muted">
-                    v{APP_VERSION}
-                  </span>
+            <div className="rounded-xl border studio-surface p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-heading font-bold flex items-center gap-2">
+                    <span>MangaBurma Studio</span>
+                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border studio-card studio-muted">
+                      v{APP_VERSION}
+                    </span>
+                  </div>
+                  <div className="text-[11px] studio-muted mt-0.5">
+                    {updateProgress.phase === "downloading"
+                      ? `Downloading v${updateInfo?.version || ""} (${updateProgress.percent}%)...`
+                      : updateProgress.phase === "installing"
+                      ? "Installing update & preparing restart..."
+                      : updateProgress.phase === "error"
+                      ? `Update failed: ${updateProgress.error}`
+                      : updateInfo
+                      ? updateInfo.nativeReady
+                        ? `New signed update v${updateInfo.version} is ready to install.`
+                        : `New version v${updateInfo.version} is available on GitHub Releases.`
+                      : updateCheckMsg || "Checks for signed updates automatically on startup."}
+                  </div>
                 </div>
-                <div className="text-[11px] studio-muted mt-0.5">
-                  {updateInfo
-                    ? `New version v${updateInfo.version} is available on GitHub Releases.`
-                    : updateCheckMsg || "Checks GitHub Releases automatically on startup."}
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {updateInfo && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={
+                          updateProgress.phase === "downloading" ||
+                          updateProgress.phase === "installing"
+                        }
+                        onClick={() => void installAppUpdate()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--color-brand)] text-zinc-950 font-semibold cursor-pointer hover:opacity-90 disabled:opacity-60 transition-opacity whitespace-nowrap"
+                      >
+                        <span>
+                          {updateProgress.phase === "downloading"
+                            ? `Downloading ${updateProgress.percent}%`
+                            : updateProgress.phase === "installing"
+                            ? "Installing..."
+                            : updateInfo.nativeReady
+                            ? `Install & Restart v${updateInfo.version}`
+                            : `Download v${updateInfo.version}`}
+                        </span>
+                      </button>
+                      {updateInfo.nativeReady && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isTauriRuntime()) {
+                              void openUrl(updateInfo.url).catch(() =>
+                                window.open(updateInfo.url, "_blank")
+                              );
+                            } else {
+                              window.open(updateInfo.url, "_blank", "noopener,noreferrer");
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border studio-card hover:border-[var(--color-border-strong)] studio-muted hover:text-[var(--color-foreground)] cursor-pointer whitespace-nowrap"
+                        >
+                          <span>Release Notes</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      checkingUpdate ||
+                      updateProgress.phase === "downloading" ||
+                      updateProgress.phase === "installing"
+                    }
+                    onClick={async () => {
+                      setCheckingUpdate(true);
+                      setUpdateCheckMsg(null);
+                      const status = await checkForUpdates();
+                      setCheckingUpdate(false);
+                      if (status === "up_to_date") {
+                        setUpdateCheckMsg(`You are up to date (v${APP_VERSION}).`);
+                      } else if (status === "error") {
+                        setUpdateCheckMsg("Could not reach GitHub Releases (offline or rate-limited).");
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border studio-card hover:border-[var(--color-border-strong)] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <ArrowsClockwise
+                      size={13}
+                      className={checkingUpdate ? "animate-spin" : ""}
+                      aria-hidden="true"
+                    />
+                    <span>{checkingUpdate ? "Checking..." : "Check for Updates"}</span>
+                  </button>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {updateInfo && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isTauriRuntime()) {
-                        void openUrl(updateInfo.url).catch(() =>
-                          window.open(updateInfo.url, "_blank")
-                        );
-                      } else {
-                        window.open(updateInfo.url, "_blank", "noopener,noreferrer");
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--color-brand)] text-zinc-950 font-semibold cursor-pointer hover:opacity-90 transition-opacity whitespace-nowrap"
-                  >
-                    <span>Download v{updateInfo.version}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={checkingUpdate}
-                  onClick={async () => {
-                    setCheckingUpdate(true);
-                    setUpdateCheckMsg(null);
-                    const status = await checkForUpdates();
-                    setCheckingUpdate(false);
-                    if (status === "up_to_date") {
-                      setUpdateCheckMsg(`You are up to date (v${APP_VERSION}).`);
-                    } else if (status === "error") {
-                      setUpdateCheckMsg("Could not reach GitHub Releases (offline or rate-limited).");
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border studio-card hover:border-[var(--color-border-strong)] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                >
-                  <ArrowsClockwise
-                    size={13}
-                    className={checkingUpdate ? "animate-spin" : ""}
-                    aria-hidden="true"
-                  />
-                  <span>{checkingUpdate ? "Checking..." : "Check for Updates"}</span>
-                </button>
-              </div>
+              {(updateProgress.phase === "downloading" ||
+                updateProgress.phase === "installing") && (
+                <div className="space-y-1">
+                  <div className="h-1.5 w-full rounded-full bg-[var(--color-primary)] overflow-hidden">
+                    <div
+                      style={{ width: `${updateProgress.percent}%` }}
+                      className="h-full bg-[var(--color-brand)] transition-all duration-200 motion-reduce:transition-none"
+                    />
+                  </div>
+                  {updateProgress.totalBytes > 0 && (
+                    <div className="flex justify-between text-[11px] font-mono studio-muted">
+                      <span>
+                        {(updateProgress.downloadedBytes / 1048576).toFixed(1)} /{" "}
+                        {(updateProgress.totalBytes / 1048576).toFixed(1)} MB
+                      </span>
+                      <span>{updateProgress.percent}%</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl border studio-surface p-4 space-y-2">

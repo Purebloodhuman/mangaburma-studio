@@ -92,3 +92,48 @@ export async function pickFolderNative(title = "Select Folder"): Promise<string 
   if (!selected || Array.isArray(selected)) return null;
   return selected;
 }
+
+export async function pickFoldersNative(
+  title = "Select Manga Chapter Folders"
+): Promise<string[] | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: true,
+    multiple: true,
+    title,
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickArchivesNative(
+  title = "Select Chapter Archives (ZIP / CBZ)"
+): Promise<string[] | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: true,
+    title,
+    filters: [
+      {
+        name: "Chapter Archives (ZIP / CBZ)",
+        extensions: ["zip", "cbz"],
+      },
+    ],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function checkNativeUpdate() {
+  if (!isTauriRuntime()) return null;
+  const { check } = await import("@tauri-apps/plugin-updater");
+  return check();
+}
+
+export async function relaunchApp(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { relaunch } = await import("@tauri-apps/plugin-process");
+  await relaunch();
+}

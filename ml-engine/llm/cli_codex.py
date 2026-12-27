@@ -59,8 +59,6 @@ class CodexCLITranslator(BaseTranslator):
                 "--skip-git-repo-check",
                 "-s",
                 "read-only",
-                "-a",
-                "never",
                 "--output-schema",
                 str(schema_file),
                 "-o",
@@ -85,9 +83,13 @@ class CodexCLITranslator(BaseTranslator):
                 scratch_dir=scratch,
             )
 
-            # Retry without -a flag or --skip-git-repo-check if an older Codex CLI version rejects a flag
-            if res.returncode != 0 and ("unexpected argument" in res.stderr.lower() or "unrecognized" in res.stderr.lower()):
-                fallback_args = ["exec", "-s", "read-only", "--output-schema", str(schema_file), "-o", str(out_file)]
+            # Retry cleanly if an older Codex CLI version rejects --skip-git-repo-check or another flag
+            err_lower = res.stderr.lower()
+            if res.returncode != 0 and ("unexpected argument" in err_lower or "unrecognized" in err_lower):
+                fallback_args = ["exec", "-s", "read-only"]
+                if "--skip-git-repo-check" not in err_lower:
+                    fallback_args.append("--skip-git-repo-check")
+                fallback_args.extend(["--output-schema", str(schema_file), "-o", str(out_file)])
                 if config.model and config.model.strip():
                     fallback_args.extend(["-m", config.model.strip()])
                 if effort:

@@ -12,11 +12,17 @@ import {
   Rows,
   X,
 } from "@phosphor-icons/react";
+import {
+  EXPORT_PREFS_KEY,
+  exportProjectHeadless,
+  loadSavedExportPrefs,
+  type SavedExportPrefs,
+} from "@/lib/export/exportProject";
 import { renderPageToBlob } from "@/lib/renderer/pageRenderer";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickFolderNative, revealPath } from "@/services/tauri";
 import { useStudioStore } from "@/stores/useStudioStore";
-import type { ExportConfig, ExportFormat, ExportResult } from "@/types";
+import type { ExportFormat, ExportResult } from "@/types";
 
 const FORMAT_OPTIONS: {
   id: ExportFormat;
@@ -61,46 +67,6 @@ const FORMAT_OPTIONS: {
     icon: Rows,
   },
 ];
-
-const EXPORT_PREFS_KEY = "mangaburma_export_prefs_v1";
-
-interface SavedExportPrefs {
-  format: ExportFormat;
-  imageFormat: "png" | "jpg" | "webp";
-  quality: number;
-  maxWidth: number;
-  activePreset: string | null;
-  outputDir: string;
-  includeComicInfo: boolean;
-  stripWidthMode: "widest" | "narrowest" | "custom";
-  stripCustomWidth: number;
-  stripGapPx: number;
-  stripAutoSliceHeight: number;
-}
-
-const DEFAULT_EXPORT_PREFS: SavedExportPrefs = {
-  format: "cbz",
-  imageFormat: "png",
-  quality: 92,
-  maxWidth: 0,
-  activePreset: null,
-  outputDir: "",
-  includeComicInfo: true,
-  stripWidthMode: "widest",
-  stripCustomWidth: 1000,
-  stripGapPx: 0,
-  stripAutoSliceHeight: 0,
-};
-
-function loadSavedExportPrefs(): SavedExportPrefs {
-  try {
-    const raw = localStorage.getItem(EXPORT_PREFS_KEY);
-    if (!raw) return DEFAULT_EXPORT_PREFS;
-    return { ...DEFAULT_EXPORT_PREFS, ...JSON.parse(raw) };
-  } catch {
-    return DEFAULT_EXPORT_PREFS;
-  }
-}
 
 export const ExportModal: React.FC = () => {
   const {
@@ -260,80 +226,21 @@ export const ExportModal: React.FC = () => {
     setResult(null);
 
     try {
-      const totalPages = project.pages.length;
-      const rendered: { filename: string; blob: Blob }[] = new Array(totalPages);
-      // Stitch/re-encode formats (vertical_strip) upload lossless PNG so Python encodes lossy JPG/WebP only once
-      const uploadFormat = format === "vertical_strip" ? "png" : format === "pdf" && imageFormat === "webp" ? "jpg" : imageFormat;
-      const renderMime: "image/png" | "image/jpeg" | "image/webp" =
-        uploadFormat === "jpg"
-          ? "image/jpeg"
-          : uploadFormat === "webp"
-          ? "image/webp"
-          : "image/png";
-      const renderExt = uploadFormat === "jpg" ? "jpg" : uploadFormat === "webp" ? "webp" : "png";
-      const renderQuality = uploadFormat === "png" ? 1.0 : Math.min(0.98, Math.max(0.6, quality / 100));
-      const targetMaxW = maxWidth > 0 ? maxWidth : null;
-
-      // Parallel page compositing (3 concurrent canvases) cuts export time ~3x while staying RAM-safe on 4K scans
-      const CONCURRENCY = Math.min(3, totalPages);
-      let nextIdx = 0;
-      let doneCount = 0;
-      setProgressText(`Rendering ${totalPages} Burmese page(s) in parallel...`);
-
-      const worker = async () => {
-        while (true) {
-          const i = nextIdx++;
-          if (i >= totalPages) break;
-          const page = project.pages[i];
-          const srcRel = page.cleanedFile || page.originalFile;
-          const scaledMaxDim =
-            targetMaxW && targetMaxW > 0
-              ? Math.max(
-                  targetMaxW,
-                  Math.round((page.height / Math.max(1, page.width)) * targetMaxW)
-                )
-              : undefined;
-          const reqMaxDim =
-            renderExt !== "png" && scaledMaxDim && scaledMaxDim <= 4096 ? scaledMaxDim : undefined;
-          const blob = await renderPageToBlob(
-            engineApi.fileUrl(project.id, srcRel, imageCacheBust, reqMaxDim),
-            page.width,
-            page.height,
-            page.regions,
-            renderMime,
-            renderQuality,
-            targetMaxW
-          );
-          rendered[i] = {
-            filename: `${String(i + 1).padStart(3, "0")}.${renderExt}`,
-            blob,
-          };
-          doneCount += 1;
-          setProgressText(`Rendered ${doneCount} of ${totalPages} page(s)...`);
-        }
-      };
-
-      await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
-
-      setProgressText(`Packaging ${format.toUpperCase()} export...`);
-      const cfg: ExportConfig = {
+      const res = await exportProjectHeadless(project, {
         format,
         imageFormat,
         quality,
-        outputDir: outputDir.trim() || null,
-        outputFilename: outputFilename.trim() || null,
-        maxWidth: targetMaxW,
+        maxWidth,
+        outputDir,
+        outputFilename,
         includeComicInfo,
-        title: project.name,
-        readingDirection: project.readingDirection,
         stripWidthMode,
         stripCustomWidth,
         stripGapPx,
-        stripGapColor: "#FFFFFF",
         stripAutoSliceHeight,
-      };
-
-      const res = await engineApi.exportProject(project.id, cfg, rendered);
+        imageCacheBust,
+        onProgress: setProgressText,
+      });
       setResult(res);
       showToast(`Exported ${res.pageCount} page(s) successfully!`, "success");
     } catch (err) {

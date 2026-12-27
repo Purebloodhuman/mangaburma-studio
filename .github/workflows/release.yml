@@ -99,6 +99,9 @@ jobs:
           .venv/Scripts/python.exe build_sidecar.py
 
       - name: Build Tauri NSIS Installer (.exe)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: npm run tauri build -- --bundles nsis
 
       - name: Package Portable Windows (.zip)
@@ -130,8 +133,10 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $exe = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $exe) { throw "NSIS installer (*-setup.exe) not found in src-tauri/target/release/bundle/nsis" }
+          $sig = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe.sig" | Select-Object -First 1
+          if (-not $sig) { throw "Updater signature (*-setup.exe.sig) not found in src-tauri/target/release/bundle/nsis" }
           $zip = Get-Item "MangaBurma-Studio-$tag-windows-x64-portable.zip"
-          gh release upload $tag $exe.FullName $zip.FullName --clobber
+          gh release upload $tag $exe.FullName $sig.FullName $zip.FullName --clobber
 
   release-macos:
     name: Build macOS App (.dmg)
@@ -165,8 +170,11 @@ jobs:
           uv pip install --python .venv/bin/python -e . pyinstaller
           .venv/bin/python build_sidecar.py
 
-      - name: Build Tauri macOS Bundle (.dmg)
-        run: npm run tauri build -- --bundles dmg
+      - name: Build Tauri macOS Bundle (.dmg & Updater .app.tar.gz)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm run tauri build -- --bundles app,dmg
 
       - name: Upload macOS Artifact (Manual Dispatch)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -187,4 +195,65 @@ jobs:
             echo "macOS DMG not found in src-tauri/target/release/bundle/dmg"
             exit 1
           fi
-          gh release upload "$TAG" "$DMG" --clobber
+          TAR=$(find src-tauri/target/release/bundle/macos -name "*.app.tar.gz" | head -n 1)
+          SIG=$(find src-tauri/target/release/bundle/macos -name "*.app.tar.gz.sig" | head -n 1)
+          if [ -z "$TAR" ] || [ -z "$SIG" ]; then
+            echo "macOS updater tarball or signature not found in src-tauri/target/release/bundle/macos"
+            exit 1
+          fi
+          gh release upload "$TAG" "$DMG" "$TAR" "$SIG" --clobber
+
+  publish-updater-manifest:
+    name: Publish Auto-Updater latest.json
+    needs: [release-windows, release-macos]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && (needs.release-windows.result == 'success' || needs.release-macos.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate & Upload latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          VERSION="${TAG#v}"
+          mkdir -p sigs
+          gh release view "$TAG" --json assets > release_assets.json
+          gh release download "$TAG" -p "*.sig" -D sigs --clobber || true
+          python3 - <<'PY'
+          import datetime, json, os, pathlib
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          data = json.loads(pathlib.Path("release_assets.json").read_text(encoding="utf-8"))
+          assets = data.get("assets", [])
+          by_name = {a["name"]: a["url"] for a in assets}
+
+          platforms = {}
+          win_exe = next((n for n in by_name if n.endswith("-setup.exe")), None)
+          win_sig = pathlib.Path("sigs") / f"{win_exe}.sig" if win_exe else None
+          if win_exe and win_sig and win_sig.exists():
+              platforms["windows-x86_64"] = {
+                  "signature": win_sig.read_text(encoding="utf-8").strip(),
+                  "url": by_name[win_exe],
+              }
+
+          mac_tar = next((n for n in by_name if n.endswith(".app.tar.gz")), None)
+          mac_sig = pathlib.Path("sigs") / f"{mac_tar}.sig" if mac_tar else None
+          if mac_tar and mac_sig and mac_sig.exists():
+              platforms["darwin-aarch64"] = {
+                  "signature": mac_sig.read_text(encoding="utf-8").strip(),
+                  "url": by_name[mac_tar],
+              }
+
+          if not platforms:
+              raise SystemExit("No signed updater assets found for latest.json")
+
+          manifest = {
+              "version": version,
+              "notes": f"MangaBurma Studio {tag}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+          gh release upload "$TAG" latest.json --clobber

@@ -260,3 +260,41 @@ export const DEFAULT_TEXT_STYLE: TextStyle = {
   rotation: 0,
   bgOverride: null,
 };
+
+export type BatchQueueItemStatus =
+  | "queued"
+  | "translating"
+  | "exporting"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface BatchQueueItem {
+  projectId: string;
+  name: string;
+  pageCount: number;
+  status: BatchQueueItemStatus;
+  completedPages: number;
+  totalPages: number;
+  stageMessage: string;
+  exportPath?: string | null;
+  error?: string | null;
+}
+
+export interface BatchQueueState {
+  items: BatchQueueItem[];
+  running: boolean;
+  cancelRequested: boolean;
+  activeJobId: string | null;
+  skipFirstPages: number;
+  autoExport: boolean;
+  exportFormat: ExportFormat;
+}
+
+export interface AppUpdateProgress {
+  phase: "idle" | "downloading" | "installing" | "ready" | "error";
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  error: string | null;
+}

@@ -1,12 +1,24 @@
 import { create } from "zustand";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { exportProjectHeadless, loadSavedExportPrefs } from "@/lib/export/exportProject";
 import { engineApi } from "@/services/api";
-import { getApiKey, getEngineInfo, listSavedKeyProviders } from "@/services/tauri";
+import {
+  checkNativeUpdate,
+  getApiKey,
+  getEngineInfo,
+  isTauriRuntime,
+  listSavedKeyProviders,
+  relaunchApp,
+} from "@/services/tauri";
 import type {
+  AppUpdateProgress,
+  BatchQueueState,
   BoundingBox,
   CanvasTool,
   CompareMode,
   DetectionScope,
   EngineHealth,
+  ExportFormat,
   GlossaryEntry,
   LocalCliStatus,
   ModelStatus,
@@ -25,9 +37,50 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
-export const APP_VERSION = "0.1.6";
+const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
+export const APP_VERSION = "0.2.0";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
+
+interface SavedBatchPrefs {
+  skipFirstPages: number;
+  autoExport: boolean;
+  exportFormat: ExportFormat;
+}
+
+const DEFAULT_BATCH_PREFS: SavedBatchPrefs = {
+  skipFirstPages: 1,
+  autoExport: false,
+  exportFormat: "cbz",
+};
+
+function loadBatchPrefs(): SavedBatchPrefs {
+  try {
+    const raw = localStorage.getItem(BATCH_PREFS_KEY);
+    if (!raw) return DEFAULT_BATCH_PREFS;
+    return { ...DEFAULT_BATCH_PREFS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_BATCH_PREFS;
+  }
+}
+
+function persistBatchPrefs(prefs: SavedBatchPrefs) {
+  try {
+    localStorage.setItem(BATCH_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const INITIAL_UPDATE_PROGRESS: AppUpdateProgress = {
+  phase: "idle",
+  percent: 0,
+  downloadedBytes: 0,
+  totalBytes: 0,
+  error: null,
+};
+
+let pendingNativeUpdate: Awaited<ReturnType<typeof checkNativeUpdate>> = null;
 
 function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
@@ -204,7 +257,9 @@ interface StudioState {
   settingsTab: "providers" | "models" | "general";
   exportOpen: boolean;
   shortcutsOpen: boolean;
-  updateInfo: { version: string; url: string } | null;
+  updateInfo: { version: string; url: string; notes?: string; nativeReady: boolean } | null;
+  updateProgress: AppUpdateProgress;
+  batchQueue: BatchQueueState;
   toast: { type: "info" | "success" | "error"; text: string } | null;
 
   // Translator preferences
@@ -236,6 +291,16 @@ interface StudioState {
   setExportOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   checkForUpdates: () => Promise<"available" | "up_to_date" | "error">;
+  installAppUpdate: () => Promise<void>;
+  enqueueChapters: (chapters: Array<{ id: string; name: string; pageCount: number }>) => void;
+  removeFromBatchQueue: (projectId: string) => void;
+  clearCompletedBatchQueue: () => void;
+  clearBatchQueue: () => void;
+  setBatchQueueOptions: (
+    patch: Partial<Pick<BatchQueueState, "skipFirstPages" | "autoExport" | "exportFormat">>
+  ) => void;
+  startBatchQueue: () => Promise<void>;
+  cancelBatchQueue: () => Promise<void>;
   showToast: (text: string, type?: "info" | "success" | "error") => void;
 
   // Project mutations (with undo + debounced autosave)
@@ -331,6 +396,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   exportOpen: false,
   shortcutsOpen: false,
   updateInfo: null,
+  updateProgress: INITIAL_UPDATE_PROGRESS,
+  batchQueue: {
+    items: [],
+    running: false,
+    cancelRequested: false,
+    activeJobId: null,
+    ...loadBatchPrefs(),
+  },
   toast: null,
 
   prefs: loadPrefs(),
@@ -506,6 +579,30 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
 
   checkForUpdates: async () => {
+    // 1. Prefer signed Tauri native updater when running inside desktop app
+    if (isTauriRuntime()) {
+      try {
+        const native = await checkNativeUpdate();
+        if (native) {
+          pendingNativeUpdate = native;
+          set({
+            updateInfo: {
+              version: native.version.replace(/^v/i, ""),
+              url: "https://github.com/Purebloodhuman/mangaburma-studio/releases/latest",
+              notes: native.body || undefined,
+              nativeReady: true,
+            },
+            updateProgress: INITIAL_UPDATE_PROGRESS,
+          });
+          return "available";
+        }
+        pendingNativeUpdate = null;
+      } catch {
+        // Fallback to GitHub Releases JSON API below (e.g. before latest.json exists)
+        pendingNativeUpdate = null;
+      }
+    }
+
     try {
       const resp = await fetch(GITHUB_LATEST_RELEASE_URL, {
         headers: { Accept: "application/vnd.github+json" },
@@ -515,14 +612,479 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const latestTag = (data.tag_name || "").trim();
       const releaseUrl = (data.html_url || "").trim();
       if (latestTag && releaseUrl && compareSemver(latestTag, APP_VERSION) > 0) {
-        set({ updateInfo: { version: latestTag.replace(/^v/i, ""), url: releaseUrl } });
+        set({
+          updateInfo: {
+            version: latestTag.replace(/^v/i, ""),
+            url: releaseUrl,
+            nativeReady: false,
+          },
+          updateProgress: INITIAL_UPDATE_PROGRESS,
+        });
         return "available";
       }
-      set({ updateInfo: null });
+      set({ updateInfo: null, updateProgress: INITIAL_UPDATE_PROGRESS });
       return "up_to_date";
     } catch {
       // Offline or rate-limited
       return "error";
+    }
+  },
+
+  installAppUpdate: async () => {
+    const cur = get().updateProgress;
+    if (cur.phase === "downloading" || cur.phase === "installing") return;
+
+    const info = get().updateInfo;
+    if (pendingNativeUpdate && isTauriRuntime()) {
+      let downloaded = 0;
+      let total = 0;
+      set({
+        updateProgress: {
+          phase: "downloading",
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          error: null,
+        },
+      });
+      try {
+        await pendingNativeUpdate.downloadAndInstall((event) => {
+          if (event.event === "Started") {
+            total = Number(event.data.contentLength || 0);
+            downloaded = 0;
+            set({
+              updateProgress: {
+                phase: "downloading",
+                percent: 0,
+                downloadedBytes: 0,
+                totalBytes: total,
+                error: null,
+              },
+            });
+          } else if (event.event === "Progress") {
+            downloaded += Number(event.data.chunkLength || 0);
+            const pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+            set({
+              updateProgress: {
+                phase: "downloading",
+                percent: pct,
+                downloadedBytes: downloaded,
+                totalBytes: total,
+                error: null,
+              },
+            });
+          } else if (event.event === "Finished") {
+            set({
+              updateProgress: {
+                phase: "installing",
+                percent: 100,
+                downloadedBytes: total || downloaded,
+                totalBytes: total || downloaded,
+                error: null,
+              },
+            });
+          }
+        });
+        set({
+          updateProgress: {
+            phase: "ready",
+            percent: 100,
+            downloadedBytes: total || downloaded,
+            totalBytes: total || downloaded,
+            error: null,
+          },
+        });
+        get().showToast("Update installed! Restarting MangaBurma Studio...", "success");
+        await relaunchApp();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set({
+          updateProgress: {
+            phase: "error",
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            error: msg,
+          },
+        });
+        get().showToast(`Auto-update failed: ${msg}`, "error");
+      }
+      return;
+    }
+
+    if (info?.url) {
+      if (isTauriRuntime()) {
+        void openUrl(info.url).catch(() => window.open(info.url, "_blank"));
+      } else {
+        window.open(info.url, "_blank", "noopener,noreferrer");
+      }
+    }
+  },
+
+  enqueueChapters: (chapters) => {
+    if (!chapters.length) return;
+    set((s) => {
+      const existing = new Set(s.batchQueue.items.map((it) => it.projectId));
+      const added = chapters
+        .filter((ch) => !existing.has(ch.id))
+        .map((ch) => ({
+          projectId: ch.id,
+          name: ch.name,
+          pageCount: ch.pageCount,
+          status: "queued" as const,
+          completedPages: 0,
+          totalPages: ch.pageCount,
+          stageMessage: "Waiting in queue...",
+          exportPath: null,
+          error: null,
+        }));
+      if (!added.length) return s;
+      return {
+        batchQueue: {
+          ...s.batchQueue,
+          items: [...s.batchQueue.items, ...added],
+        },
+      };
+    });
+  },
+
+  removeFromBatchQueue: (projectId) => {
+    set((s) => {
+      const target = s.batchQueue.items.find((it) => it.projectId === projectId);
+      if (target && (target.status === "translating" || target.status === "exporting")) {
+        return s;
+      }
+      return {
+        batchQueue: {
+          ...s.batchQueue,
+          items: s.batchQueue.items.filter((it) => it.projectId !== projectId),
+        },
+      };
+    });
+  },
+
+  clearCompletedBatchQueue: () => {
+    set((s) => ({
+      batchQueue: {
+        ...s.batchQueue,
+        items: s.batchQueue.items.filter((it) => it.status !== "done"),
+      },
+    }));
+  },
+
+  clearBatchQueue: () => {
+    if (get().batchQueue.running) return;
+    set((s) => ({
+      batchQueue: {
+        ...s.batchQueue,
+        items: [],
+      },
+    }));
+  },
+
+  setBatchQueueOptions: (patch) => {
+    set((s) => {
+      const next = { ...s.batchQueue, ...patch };
+      persistBatchPrefs({
+        skipFirstPages: next.skipFirstPages,
+        autoExport: next.autoExport,
+        exportFormat: next.exportFormat,
+      });
+      return { batchQueue: next };
+    });
+  },
+
+  startBatchQueue: async () => {
+    const state = get();
+    if (state.batchQueue.running) return;
+    if (state.job.active) {
+      state.showToast("Wait for the current page translation to finish first.", "info");
+      return;
+    }
+    const runnable = state.batchQueue.items.filter(
+      (it) => it.status === "queued" || it.status === "error" || it.status === "cancelled"
+    );
+    if (!runnable.length) {
+      state.showToast("Add at least one chapter to the Batch Queue first.", "info");
+      return;
+    }
+
+    const translator = await state.buildActiveTranslatorConfig();
+    const meta = state.providers.find((p) => p.id === translator.provider);
+    if (meta?.requiresApiKey && !translator.apiKey) {
+      state.showToast(`Add your ${meta.name} API key in Settings first.`, "error");
+      set({ settingsOpen: true, settingsTab: "providers" });
+      return;
+    }
+
+    const patchItem = (
+      projectId: string,
+      patch: Partial<BatchQueueState["items"][number]>
+    ) => {
+      set((s) => ({
+        batchQueue: {
+          ...s.batchQueue,
+          items: s.batchQueue.items.map((it) =>
+            it.projectId === projectId ? { ...it, ...patch } : it
+          ),
+        },
+      }));
+    };
+
+    set((s) => ({
+      batchQueue: {
+        ...s.batchQueue,
+        running: true,
+        cancelRequested: false,
+        activeJobId: null,
+      },
+    }));
+
+    let completedChapters = 0;
+    let failedChapters = 0;
+
+    try {
+      const idsToRun = runnable.map((it) => it.projectId);
+      for (const projId of idsToRun) {
+        if (get().batchQueue.cancelRequested) {
+          patchItem(projId, { status: "cancelled", stageMessage: "Cancelled." });
+          break;
+        }
+
+        patchItem(projId, {
+          status: "translating",
+          completedPages: 0,
+          error: null,
+          stageMessage: "Loading chapter...",
+        });
+
+        try {
+          let proj = await engineApi.getProject(projId);
+          if (!proj.pages.length) {
+            patchItem(projId, {
+              status: "error",
+              error: "Chapter has no pages.",
+              stageMessage: "No pages found.",
+            });
+            failedChapters += 1;
+            continue;
+          }
+
+          const skipCount = get().batchQueue.skipFirstPages;
+          const anyExcluded = proj.pages.some((p) => p.excluded);
+          if (skipCount > 0 && !anyExcluded) {
+            const actualSkip = Math.min(skipCount, Math.max(0, proj.pages.length - 1));
+            if (actualSkip > 0) {
+              proj = {
+                ...proj,
+                pages: proj.pages.map((p, idx) =>
+                  idx < actualSkip ? { ...p, excluded: true } : p
+                ),
+              };
+              await engineApi.saveProject(proj);
+            }
+          }
+
+          const targetPageIds = proj.pages.filter((p) => !p.excluded).map((p) => p.id);
+          if (!targetPageIds.length) {
+            patchItem(projId, {
+              status: "error",
+              error: "All pages are skipped.",
+              stageMessage: "All pages are skipped.",
+            });
+            failedChapters += 1;
+            continue;
+          }
+
+          patchItem(projId, {
+            totalPages: targetPageIds.length,
+            stageMessage: `Starting ${targetPageIds.length} page(s)...`,
+          });
+
+          const chapterTranslator = {
+            ...translator,
+            keepNamesInEnglish: Boolean(
+              proj.keepNamesInEnglish ?? get().prefs.keepNamesInEnglish
+            ),
+          };
+          const { jobId } = await engineApi.startTranslateJob(
+            proj.id,
+            targetPageIds,
+            chapterTranslator,
+            false
+          );
+          set((s) => ({
+            batchQueue: { ...s.batchQueue, activeJobId: jobId },
+          }));
+
+          const jobOutcome = await new Promise<{
+            status: "complete" | "cancelled" | "error";
+            message: string;
+          }>((resolve) => {
+            const es = engineApi.subscribeJobEvents(
+              jobId,
+              async (ev) => {
+                const type = String(ev.type || "");
+                if (type === "stage") {
+                  patchItem(proj.id, { stageMessage: String(ev.message || "") });
+                } else if (type === "page_done") {
+                  const done = Number(ev.completed || 0);
+                  const tot = Number(ev.total || targetPageIds.length);
+                  patchItem(proj.id, {
+                    completedPages: done,
+                    totalPages: tot,
+                    stageMessage: ev.filename
+                      ? `Finished ${String(ev.filename)} (${done}/${tot})`
+                      : `Translated ${done}/${tot} page(s)`,
+                  });
+                  if (get().project?.id === proj.id) {
+                    const refreshed = await engineApi.getProject(proj.id).catch(() => null);
+                    if (refreshed && get().project?.id === proj.id) {
+                      get().setProjectFromServer(refreshed, true);
+                    }
+                  }
+                } else if (type === "page_error") {
+                  const done = Number(ev.completed || 0);
+                  const tot = Number(ev.total || targetPageIds.length);
+                  patchItem(proj.id, {
+                    completedPages: done,
+                    totalPages: tot,
+                    stageMessage: String(ev.message || "Page error; continuing..."),
+                  });
+                } else if (type === "complete") {
+                  es.close();
+                  resolve({
+                    status: "complete",
+                    message: String(ev.message || "Translated"),
+                  });
+                } else if (type === "cancelled") {
+                  es.close();
+                  resolve({ status: "cancelled", message: "Cancelled." });
+                } else if (type === "error") {
+                  es.close();
+                  resolve({
+                    status: "error",
+                    message: String(ev.message || "Translation failed"),
+                  });
+                }
+              },
+              () => {
+                es.close();
+                resolve({ status: "error", message: "Lost connection to local engine." });
+              }
+            );
+            activeJobEventSource = es;
+          });
+
+          activeJobEventSource = null;
+          set((s) => ({
+            batchQueue: { ...s.batchQueue, activeJobId: null },
+          }));
+
+          if (jobOutcome.status === "cancelled" || get().batchQueue.cancelRequested) {
+            patchItem(proj.id, { status: "cancelled", stageMessage: "Cancelled." });
+            void get().refreshProjects();
+            break;
+          }
+          if (jobOutcome.status === "error") {
+            patchItem(proj.id, {
+              status: "error",
+              error: jobOutcome.message,
+              stageMessage: jobOutcome.message,
+            });
+            failedChapters += 1;
+            void get().refreshProjects();
+            continue;
+          }
+
+          if (get().project?.id === proj.id) {
+            const refreshed = await engineApi.getProject(proj.id).catch(() => null);
+            if (refreshed && get().project?.id === proj.id) {
+              get().setProjectFromServer(refreshed, true);
+            }
+          }
+
+          let exportPath: string | null = null;
+          if (get().batchQueue.autoExport) {
+            patchItem(proj.id, {
+              status: "exporting",
+              stageMessage: "Rendering & packaging export...",
+            });
+            const freshProj = await engineApi.getProject(proj.id);
+            const savedExport = loadSavedExportPrefs();
+            const exportRes = await exportProjectHeadless(freshProj, {
+              format: get().batchQueue.exportFormat,
+              imageFormat: savedExport.imageFormat,
+              quality: savedExport.quality,
+              maxWidth: savedExport.maxWidth,
+              outputDir: savedExport.outputDir,
+              includeComicInfo: savedExport.includeComicInfo,
+              stripWidthMode: savedExport.stripWidthMode,
+              stripCustomWidth: savedExport.stripCustomWidth,
+              stripGapPx: savedExport.stripGapPx,
+              stripAutoSliceHeight: savedExport.stripAutoSliceHeight,
+              imageCacheBust: Date.now(),
+              onProgress: (msg) => patchItem(proj.id, { stageMessage: msg }),
+            });
+            exportPath = exportRes.outputPath;
+          }
+
+          patchItem(proj.id, {
+            status: "done",
+            completedPages: targetPageIds.length,
+            totalPages: targetPageIds.length,
+            exportPath,
+            stageMessage: exportPath ? "Translated & exported!" : "Ready for review!",
+          });
+          completedChapters += 1;
+          void get().refreshProjects();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          patchItem(projId, {
+            status: "error",
+            error: msg,
+            stageMessage: msg,
+          });
+          failedChapters += 1;
+        }
+      }
+    } finally {
+      const wasCancelled = get().batchQueue.cancelRequested;
+      set((s) => ({
+        batchQueue: {
+          ...s.batchQueue,
+          running: false,
+          cancelRequested: false,
+          activeJobId: null,
+        },
+      }));
+      void get().refreshProjects();
+      if (wasCancelled) {
+        get().showToast(
+          `Batch queue stopped (${completedChapters} completed).`,
+          "info"
+        );
+      } else if (failedChapters > 0) {
+        get().showToast(
+          `Batch queue finished: ${completedChapters} done, ${failedChapters} failed.`,
+          "error"
+        );
+      } else if (completedChapters > 0) {
+        get().showToast(
+          `Batch queue complete! ${completedChapters} chapter(s) finished.`,
+          "success"
+        );
+      }
+    }
+  },
+
+  cancelBatchQueue: async () => {
+    const activeJobId = get().batchQueue.activeJobId;
+    set((s) => ({
+      batchQueue: { ...s.batchQueue, cancelRequested: true },
+    }));
+    if (activeJobId) {
+      await engineApi.cancelJob(activeJobId).catch(() => {});
     }
   },
 
@@ -1196,6 +1758,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   startTranslation: async (pageIds, retranslateOnly = false) => {
+    if (get().batchQueue.running) {
+      get().showToast("Batch Queue is running. Stop it before starting a single-page job.", "info");
+      return;
+    }
     if (get().job.active) return;
     const project = get().project;
     if (!project || !pageIds.length) return;
