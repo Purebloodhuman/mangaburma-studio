@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { exportProjectHeadless, loadSavedExportPrefs } from "@/lib/export/exportProject";
+import { detectClientPlatform, hasReadyReleaseAsset } from "@/lib/updater/releaseCheck";
 import { engineApi } from "@/services/api";
 import {
   checkNativeUpdate,
@@ -40,7 +41,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
 const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.2.3";
+export const APP_VERSION = "0.2.4";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -723,10 +724,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         headers: { Accept: "application/vnd.github+json" },
       });
       if (!resp.ok) return "error";
-      const data = (await resp.json()) as { tag_name?: string; html_url?: string };
+      const data = (await resp.json()) as {
+        tag_name?: string;
+        html_url?: string;
+        draft?: boolean;
+        prerelease?: boolean;
+        assets?: Array<{ name?: string }>;
+      };
       const latestTag = (data.tag_name || "").trim();
       const releaseUrl = (data.html_url || "").trim();
-      if (latestTag && releaseUrl && compareSemver(latestTag, APP_VERSION) > 0) {
+      const platform = detectClientPlatform(get().health?.runtime.platform);
+      if (
+        !data.draft &&
+        !data.prerelease &&
+        latestTag &&
+        releaseUrl &&
+        compareSemver(latestTag, APP_VERSION) > 0 &&
+        hasReadyReleaseAsset(data.assets, platform)
+      ) {
         set({
           updateInfo: {
             version: latestTag.replace(/^v/i, ""),
