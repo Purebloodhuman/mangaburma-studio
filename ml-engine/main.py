@@ -59,15 +59,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.5", lifespan=_lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="MangaBurma ML & Export Engine", version="0.1.6", lifespan=_lifespan)
 
 
 @app.middleware("http")
@@ -78,6 +70,16 @@ async def verify_local_token(request: Request, call_next):
         if header_token != LOCAL_TOKEN and query_token != LOCAL_TOKEN:
             return JSONResponse(status_code=401, content={"detail": "Unauthorized local request"})
     return await call_next(request)
+
+
+# Register CORSMiddleware AFTER http middleware (Starlette runs LIFO) so 401 responses include CORS headers
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +240,8 @@ async def update_project(project_id: str, data: ProjectData):
 
 @app.delete("/api/projects/{project_id}")
 async def delete_project(project_id: str):
+    if _orchestrator_instance is not None:
+        _orchestrator_instance.clear_project_caches(project_id)
     project_store.delete_project(project_id)
     return {"deleted": True}
 
@@ -268,6 +272,8 @@ async def import_local_paths(project_id: str, body: ImportPathsBody):
 @app.delete("/api/projects/{project_id}/pages/{page_id}")
 async def delete_page(project_id: str, page_id: str):
     try:
+        if _orchestrator_instance is not None:
+            _orchestrator_instance.clear_page_caches(project_id, page_id)
         proj = project_store.delete_page(project_id, page_id)
         return proj.model_dump()
     except FileNotFoundError as exc:
@@ -577,26 +583,26 @@ async def export_project(
     if config.format == "images_folder":
         from exporter.images_zip import export_images_folder
 
-        return export_images_folder(page_blobs, out_dir, config, project.name)
+        return await asyncio.to_thread(export_images_folder, page_blobs, out_dir, config, project.name)
     if config.format == "images_zip":
         from exporter.images_zip import export_images_zip
 
-        return export_images_zip(page_blobs, out_dir, config, project.name)
+        return await asyncio.to_thread(export_images_zip, page_blobs, out_dir, config, project.name)
     if config.format == "cbz":
         from exporter.cbz import export_cbz
 
-        return export_cbz(page_blobs, out_dir, config, project.name)
+        return await asyncio.to_thread(export_cbz, page_blobs, out_dir, config, project.name)
     if config.format == "pdf":
         from exporter.pdf import export_pdf
 
-        return export_pdf(page_blobs, out_dir, config, project.name)
+        return await asyncio.to_thread(export_pdf, page_blobs, out_dir, config, project.name)
     if config.format == "epub":
         from exporter.epub import export_epub
 
-        return export_epub(page_blobs, out_dir, config, project.name)
+        return await asyncio.to_thread(export_epub, page_blobs, out_dir, config, project.name)
     if config.format == "vertical_strip":
         from exporter.vertical_strip import export_vertical_strip
 
-        return export_vertical_strip(page_blobs, out_dir, config, project.name)
+        return await asyncio.to_thread(export_vertical_strip, page_blobs, out_dir, config, project.name)
 
     raise HTTPException(status_code=400, detail=f"Unsupported export format: {config.format}")

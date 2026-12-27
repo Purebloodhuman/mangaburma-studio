@@ -5,6 +5,9 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
+import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,6 +188,29 @@ class TranslationJob:
             wake.set()
 
 
+def _write_png_atomic(path: Path, data: np.ndarray | bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, np.ndarray):
+        ok, buf = cv2.imencode(".png", data, FAST_PNG_PARAMS)
+        if not ok:
+            raise RuntimeError(f"Failed to encode PNG: {path.name}")
+        raw = buf.tobytes()
+    else:
+        raw = data
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".png.tmp")
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
 class PipelineOrchestrator:
     def __init__(self) -> None:
         self._detector = ComicTextDetectorONNX()
@@ -192,14 +218,33 @@ class PipelineOrchestrator:
         self._inpainter = HybridInpainter()
         self._jobs: dict[str, TranslationJob] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        # Per-(project_id, page_id) undo/redo stacks of cleaned PNG snapshots (up to 20 steps)
-        self._cleanup_undo: dict[tuple[str, str], list[bytes]] = {}
+        # Per-(project_id, page_id) undo/redo stacks of cleaned PNG snapshots (up to 20 steps, LRU 8 pages)
+        self._max_undo_pages = 8
+        self._cleanup_undo: OrderedDict[tuple[str, str], list[bytes]] = OrderedDict()
         self._cleanup_redo: dict[tuple[str, str], list[bytes]] = {}
         # 2-page LRU RAM pixel cache so consecutive Clean Up brush strokes skip 2x 4K PNG disk decodes
         self._pixel_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._cache_lock = threading.RLock()
+
+    def clear_page_caches(self, project_id: str, page_id: str) -> None:
+        key = (project_id, page_id)
+        with self._cache_lock:
+            self._pixel_cache.pop(key, None)
+            self._cleanup_undo.pop(key, None)
+            self._cleanup_redo.pop(key, None)
+
+    def clear_project_caches(self, project_id: str) -> None:
+        with self._cache_lock:
+            for k in [k for k in self._pixel_cache.keys() if k[0] == project_id]:
+                self._pixel_cache.pop(k, None)
+            for k in [k for k in self._cleanup_undo.keys() if k[0] == project_id]:
+                self._cleanup_undo.pop(k, None)
+            for k in [k for k in self._cleanup_redo.keys() if k[0] == project_id]:
+                self._cleanup_redo.pop(k, None)
 
     def _invalidate_pixel_cache(self, project_id: str, page_id: str) -> None:
-        self._pixel_cache.pop((project_id, page_id), None)
+        with self._cache_lock:
+            self._pixel_cache.pop((project_id, page_id), None)
 
     def _file_sig(self, path: Path) -> tuple[int, int]:
         if not path.exists():
@@ -217,20 +262,21 @@ class PipelineOrchestrator:
         key = (project_id, page_id)
         orig_sig = self._file_sig(orig_path)
         clean_sig = self._file_sig(cleaned_path)
-        entry = self._pixel_cache.get(key)
-        if entry is not None and entry["orig_sig"] == orig_sig:
-            self._pixel_cache.move_to_end(key)
-            orig_bgr = entry["orig_bgr"]
-            if cleaned_path.exists():
-                if entry["clean_sig"] == clean_sig and entry["cleaned_bgr"] is not None:
-                    return orig_bgr, entry["cleaned_bgr"]
-                cleaned_bgr = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
-                if cleaned_bgr is None:
-                    cleaned_bgr = orig_bgr.copy()
-                entry["cleaned_bgr"] = cleaned_bgr
-                entry["clean_sig"] = clean_sig
-                return orig_bgr, cleaned_bgr
-            return orig_bgr, orig_bgr.copy()
+        with self._cache_lock:
+            entry = self._pixel_cache.get(key)
+            if entry is not None and entry["orig_sig"] == orig_sig:
+                self._pixel_cache.move_to_end(key)
+                orig_bgr = entry["orig_bgr"]
+                if cleaned_path.exists():
+                    if entry["clean_sig"] == clean_sig and entry["cleaned_bgr"] is not None:
+                        return orig_bgr, entry["cleaned_bgr"]
+                    cleaned_bgr = cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+                    if cleaned_bgr is None:
+                        cleaned_bgr = orig_bgr.copy()
+                    entry["cleaned_bgr"] = cleaned_bgr
+                    entry["clean_sig"] = clean_sig
+                    return orig_bgr, cleaned_bgr
+                return orig_bgr, orig_bgr.copy()
 
         orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
         if orig_bgr is None:
@@ -242,15 +288,16 @@ class PipelineOrchestrator:
         )
         if cleaned_bgr is None:
             cleaned_bgr = orig_bgr.copy()
-        self._pixel_cache[key] = {
-            "orig_bgr": orig_bgr,
-            "orig_sig": orig_sig,
-            "cleaned_bgr": cleaned_bgr,
-            "clean_sig": clean_sig,
-        }
-        self._pixel_cache.move_to_end(key)
-        while len(self._pixel_cache) > 2:
-            self._pixel_cache.popitem(last=False)
+        with self._cache_lock:
+            self._pixel_cache[key] = {
+                "orig_bgr": orig_bgr,
+                "orig_sig": orig_sig,
+                "cleaned_bgr": cleaned_bgr,
+                "clean_sig": clean_sig,
+            }
+            self._pixel_cache.move_to_end(key)
+            while len(self._pixel_cache) > 2:
+                self._pixel_cache.popitem(last=False)
         return orig_bgr, cleaned_bgr
 
     def _store_cleaned_pixels(
@@ -263,15 +310,16 @@ class PipelineOrchestrator:
         cleaned_path: Path,
     ) -> None:
         key = (project_id, page_id)
-        self._pixel_cache[key] = {
-            "orig_bgr": orig_bgr,
-            "orig_sig": self._file_sig(orig_path),
-            "cleaned_bgr": cleaned_bgr,
-            "clean_sig": self._file_sig(cleaned_path),
-        }
-        self._pixel_cache.move_to_end(key)
-        while len(self._pixel_cache) > 2:
-            self._pixel_cache.popitem(last=False)
+        with self._cache_lock:
+            self._pixel_cache[key] = {
+                "orig_bgr": orig_bgr,
+                "orig_sig": self._file_sig(orig_path),
+                "cleaned_bgr": cleaned_bgr,
+                "clean_sig": self._file_sig(cleaned_path),
+            }
+            self._pixel_cache.move_to_end(key)
+            while len(self._pixel_cache) > 2:
+                self._pixel_cache.popitem(last=False)
 
     def warmup(self) -> None:
         """Pre-warm RapidOCR ONNX sessions silently after sidecar startup to avoid Page 1 cold stall."""
@@ -287,6 +335,16 @@ class PipelineOrchestrator:
             self._inpainter = HybridInpainter(force_cpu=force_cpu)
 
     def start_job(self, project_id: str, req: TranslateJobRequest) -> TranslationJob:
+        if len(self._jobs) > 25:
+            stale_ids = [
+                jid
+                for jid, j in self._jobs.items()
+                if j.status in ("done", "error", "cancelled")
+                and (jid not in self._tasks or self._tasks[jid].done())
+            ]
+            for jid in stale_ids:
+                self._jobs.pop(jid, None)
+                self._tasks.pop(jid, None)
         job_id = uuid.uuid4().hex[:12]
         job = TranslationJob(id=job_id, project_id=project_id)
         self._jobs[job_id] = job
@@ -299,15 +357,37 @@ class PipelineOrchestrator:
 
     def cancel_job(self, job_id: str) -> bool:
         job = self._jobs.get(job_id)
-        if not job:
+        if not job or job.status in ("done", "error", "cancelled"):
             return False
         job.cancel_event.set()
-        job.status = "cancelled"
         task = self._tasks.get(job_id)
-        if (task is None or task.done()) and not job.cancelled_emitted:
-            job.cancelled_emitted = True
-            job.emit({"type": "cancelled", "message": "Translation cancelled by user."})
+        if task is not None and not task.done():
+            # Cancel the running asyncio task so active Cloud httpx requests abort immediately
+            # instead of hanging up to 120s; _run_job's CancelledError handler will reset
+            # "processing" pages, set job.status = "cancelled", and emit "cancelled" once.
+            task.cancel()
+        else:
+            job.status = "cancelled"
+            if not job.cancelled_emitted:
+                job.cancelled_emitted = True
+                job.emit({"type": "cancelled", "message": "Translation cancelled by user."})
         return True
+
+    def _save_page_update(self, project_id: str, page: PageRecord) -> None:
+        """Merge ONLY this page's pipeline fields into the latest project.json under lock
+        so user edits on other pages or glossary are never overwritten during Translate All."""
+        snapshot = page.model_copy(deep=True)
+
+        def _apply(latest: ProjectData) -> None:
+            target = next((p for p in latest.pages if p.id == snapshot.id), None)
+            if target is None:
+                return
+            target.status = snapshot.status
+            target.error = snapshot.error
+            target.cleanedFile = snapshot.cleanedFile
+            target.regions = snapshot.regions
+
+        project_store.update_project(project_id, _apply)
 
     async def subscribe(self, job_id: str) -> AsyncGenerator[str, None]:
         job = self._jobs.get(job_id)
@@ -554,11 +634,14 @@ class PipelineOrchestrator:
         if v_provider not in ("gemini", "openai", "claude", "openrouter", "custom"):
             return False
 
-        v_config = config.model_copy(
+        eff_glossary, base_eff_config = self._resolve_glossary_and_config(project, config)
+        same_provider = v_provider == config.provider
+        v_config = base_eff_config.model_copy(
             update={
                 "provider": v_provider,
-                "apiKey": config.visionApiKey or config.apiKey,
-                "model": config.visionModel or config.model,
+                "apiKey": config.visionApiKey if config.visionApiKey else (config.apiKey if same_provider else None),
+                "model": config.visionModel if config.visionModel else (config.model if same_provider else ""),
+                "baseUrl": config.baseUrl if (same_provider or v_provider == "custom") else None,
             }
         )
         translator = get_translator(v_provider)
@@ -574,7 +657,11 @@ class PipelineOrchestrator:
         y1 = max(0, int(region.box.y) - 8)
         x2 = min(w, int(region.box.x + region.box.w) + 8)
         y2 = min(h, int(region.box.y + region.box.h) + 8)
+        if x2 <= x1 or y2 <= y1:
+            return False
         crop = img_bgr[y1:y2, x1:x2]
+        if crop is None or crop.size == 0:
+            return False
         ok, buf = cv2.imencode(".png", crop)
         if not ok:
             return False
@@ -584,7 +671,7 @@ class PipelineOrchestrator:
                 buf.tobytes(),
                 config=v_config,
                 tone=project.tone,
-                glossary=project.glossary,
+                glossary=eff_glossary,
             )
             if eng:
                 region.englishText = eng
@@ -861,7 +948,7 @@ class PipelineOrchestrator:
                                 raise asyncio.CancelledError()
                             page.status = "processing"
                             page.error = None
-                            project_store.save_project(project)
+                            self._save_page_update(project.id, page)
 
                             if page.id in prefetched_errors:
                                 v_exc = prefetched_errors[page.id]
@@ -869,7 +956,7 @@ class PipelineOrchestrator:
                                 page.error = str(v_exc)
                                 failed_pages += 1
                                 completed += 1
-                                project_store.save_project(project)
+                                self._save_page_update(project.id, page)
                                 job.emit(
                                     {
                                         "type": "page_error",
@@ -886,7 +973,7 @@ class PipelineOrchestrator:
 
                             if page.id in prefetched_map:
                                 page.cleanedFile, page.regions = prefetched_map[page.id]
-                                project_store.save_project(project)
+                                self._save_page_update(project.id, page)
                                 ready_pages.append(page)
                             else:
                                 should_run_vision = (not req.skipVision) and (
@@ -910,7 +997,7 @@ class PipelineOrchestrator:
                                         )
                                         page.cleanedFile = cleaned_rel
                                         page.regions = regs
-                                        project_store.save_project(project)
+                                        self._save_page_update(project.id, page)
                                     except asyncio.CancelledError:
                                         raise
                                     except Exception as v_exc:
@@ -918,7 +1005,7 @@ class PipelineOrchestrator:
                                         page.error = str(v_exc)
                                         failed_pages += 1
                                         completed += 1
-                                        project_store.save_project(project)
+                                        self._save_page_update(project.id, page)
                                         job.emit(
                                             {
                                                 "type": "page_error",
@@ -942,6 +1029,8 @@ class PipelineOrchestrator:
                         items_to_translate: list[tuple[PageRecord, TextRegion]] = []
                         for page in chunk_pages:
                             for reg in page.regions:
+                                if job.cancel_event.is_set():
+                                    raise asyncio.CancelledError()
                                 if reg.deleted:
                                     continue
                                 handled_by_vision = await self._maybe_vision_fallback(
@@ -1090,7 +1179,7 @@ class PipelineOrchestrator:
                                         c_page.error = str(err)
                                         failed_pages += 1
                                         completed += 1
-                                        project_store.save_project(project)
+                                        self._save_page_update(project.id, c_page)
                                         job.emit(
                                             {
                                                 "type": "page_error",
@@ -1110,7 +1199,7 @@ class PipelineOrchestrator:
                                     for c_page in group_pages:
                                         c_page.status = "review"
                                         completed += 1
-                                        project_store.save_project(project)
+                                        self._save_page_update(project.id, c_page)
                                         job.emit(
                                             {
                                                 "type": "page_done",
@@ -1225,7 +1314,7 @@ class PipelineOrchestrator:
                         for page in chunk_pages:
                             page.status = "review"
                             completed += 1
-                            project_store.save_project(project)
+                            self._save_page_update(project.id, page)
                             job.emit(
                                 {
                                     "type": "page_done",
@@ -1245,7 +1334,7 @@ class PipelineOrchestrator:
                             page.error = str(page_exc)
                             failed_pages += 1
                             completed += 1
-                            project_store.save_project(project)
+                            self._save_page_update(project.id, page)
                             job.emit(
                                 {
                                     "type": "page_error",
@@ -1285,17 +1374,18 @@ class PipelineOrchestrator:
         except asyncio.CancelledError:
             job.status = "cancelled"
             try:
-                latest_proj = project_store.load_project(job.project_id)
-                dirty = False
-                for p in latest_proj.pages:
-                    if p.status == "processing":
-                        has_burmese = any(
-                            r.burmeseText.strip() for r in p.regions if not r.deleted
-                        )
-                        p.status = "review" if has_burmese else "pending"
-                        dirty = True
-                if dirty:
-                    project_store.save_project(latest_proj)
+                with project_store.project_lock(job.project_id):
+                    latest_proj = project_store.load_project(job.project_id)
+                    dirty = False
+                    for p in latest_proj.pages:
+                        if p.status == "processing":
+                            has_burmese = any(
+                                r.burmeseText.strip() for r in p.regions if not r.deleted
+                            )
+                            p.status = "review" if has_burmese else "pending"
+                            dirty = True
+                    if dirty:
+                        project_store.save_project(latest_proj)
             except Exception:
                 pass
             if not job.cancelled_emitted:
@@ -1304,12 +1394,13 @@ class PipelineOrchestrator:
         except Exception as exc:
             job.status = "error"
             try:
-                project = project_store.load_project(job.project_id)
-                for p in project.pages:
-                    if p.status == "processing":
-                        p.status = "error"
-                        p.error = str(exc)
-                project_store.save_project(project)
+                with project_store.project_lock(job.project_id):
+                    project = project_store.load_project(job.project_id)
+                    for p in project.pages:
+                        if p.status == "processing":
+                            p.status = "error"
+                            p.error = str(exc)
+                    project_store.save_project(project)
             except Exception:
                 pass
             job.emit({"type": "error", "message": str(exc)})
@@ -1334,11 +1425,23 @@ class PipelineOrchestrator:
         if english_override is not None:
             region.englishText = english_override.strip()
 
+        def _merge_region(latest: ProjectData) -> None:
+            pg = next((p for p in latest.pages if p.id == page_id), None)
+            if not pg:
+                return
+            rg = next((r for r in pg.regions if r.id == region_id), None)
+            if not rg:
+                return
+            rg.englishText = region.englishText
+            rg.burmeseText = region.burmeseText
+            rg.ocrConfidence = region.ocrConfidence
+            rg.needsVisionFallback = region.needsVisionFallback
+
         if use_vision_ocr:
             v_config = config.model_copy(update={"visionFallback": "always"})
             ok = await self._maybe_vision_fallback(project, page, region, v_config)
             if ok:
-                project_store.save_project(project)
+                project_store.update_project(project_id, _merge_region)
                 return region
 
         if not region.englishText.strip():
@@ -1381,30 +1484,36 @@ class PipelineOrchestrator:
         translated, _ = await translator.translate_batch(**kwargs)
         if translated and translated[0].burmese:
             region.burmeseText = normalize_myanmar_unicode(translated[0].burmese)
-        project_store.save_project(project)
+        project_store.update_project(project_id, _merge_region)
         return region
 
     def _push_cleanup_snapshot(
         self, project_id: str, page_id: str, cleaned_path: Path, orig_bgr: np.ndarray
     ) -> int:
         key = (project_id, page_id)
-        undo_stack = self._cleanup_undo.setdefault(key, [])
         if cleaned_path.exists():
             prev_bytes = cleaned_path.read_bytes()
         else:
             ok, buf = cv2.imencode(".png", orig_bgr, FAST_PNG_PARAMS)
             prev_bytes = buf.tobytes() if ok else b""
-        if prev_bytes:
-            undo_stack.append(prev_bytes)
-            if len(undo_stack) > 20:
-                del undo_stack[:-20]
-        # Any new edit clears the redo branch
-        self._cleanup_redo[key] = []
-        return len(undo_stack)
+        with self._cache_lock:
+            undo_stack = self._cleanup_undo.setdefault(key, [])
+            if prev_bytes:
+                undo_stack.append(prev_bytes)
+                if len(undo_stack) > 20:
+                    del undo_stack[:-20]
+            self._cleanup_undo.move_to_end(key)
+            # Any new edit clears the redo branch
+            self._cleanup_redo[key] = []
+            while len(self._cleanup_undo) > self._max_undo_pages:
+                evicted_key, _ = self._cleanup_undo.popitem(last=False)
+                self._cleanup_redo.pop(evicted_key, None)
+            return len(undo_stack)
 
     def get_cleanup_history_depth(self, project_id: str, page_id: str) -> tuple[int, int]:
         key = (project_id, page_id)
-        return len(self._cleanup_undo.get(key) or []), len(self._cleanup_redo.get(key) or [])
+        with self._cache_lock:
+            return len(self._cleanup_undo.get(key) or []), len(self._cleanup_redo.get(key) or [])
 
     def clean_manual_region(
         self,
@@ -1421,88 +1530,89 @@ class PipelineOrchestrator:
         from the old cleaned position first (bringing back any accidentally cleaned face/art)
         and then cleans strictly inside the newly adjusted box.
         """
-        project = project_store.load_project(project_id)
-        page = next((p for p in project.pages if p.id == page_id), None)
-        if not page:
-            raise FileNotFoundError(f"Page not found: {page_id}")
+        with project_store.project_lock(project_id):
+            project = project_store.load_project(project_id)
+            page = next((p for p in project.pages if p.id == page_id), None)
+            if not page:
+                raise FileNotFoundError(f"Page not found: {page_id}")
 
-        pdir = project_store.ensure_dirs(project_id)
-        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
-        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
-        cleaned_path = pdir / cleaned_rel
+            pdir = project_store.ensure_dirs(project_id)
+            orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+            cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+            cleaned_path = project_store.resolve_asset_path(project_id, cleaned_rel)
 
-        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
-        if orig_bgr is None:
-            raise RuntimeError("Failed to load original page image")
+            orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+            if orig_bgr is None:
+                raise RuntimeError("Failed to load original page image")
 
-        # Snapshot current cleaned layer for Undo/Redo BEFORE modifying pixels
-        self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+            # Snapshot current cleaned layer for Undo/Redo BEFORE modifying pixels
+            self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
 
-        target_reg = next((r for r in page.regions if r.id == region_id), None) if region_id else None
+            target_reg = next((r for r in page.regions if r.id == region_id), None) if region_id else None
 
-        # Step 1: If re-cleaning an adjusted existing box, restore original art from old cleaned area first!
-        if restore_previous and target_reg is not None and cleaned_path.exists():
-            old_box = target_reg.cleanedBox or target_reg.box
-            old_mask_path = (
-                project_store.resolve_asset_path(project_id, target_reg.maskFile)
-                if target_reg.maskFile
-                else None
+            # Step 1: If re-cleaning an adjusted existing box, restore original art from old cleaned area first!
+            if restore_previous and target_reg is not None and cleaned_path.exists():
+                old_box = target_reg.cleanedBox or target_reg.box
+                old_mask_path = (
+                    project_store.resolve_asset_path(project_id, target_reg.maskFile)
+                    if target_reg.maskFile
+                    else None
+                )
+                restore_region_from_original(orig_path, cleaned_path, old_box, old_mask_path)
+
+            base_bgr = (
+                cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
+                if cleaned_path.exists()
+                else orig_bgr.copy()
             )
-            restore_region_from_original(orig_path, cleaned_path, old_box, old_mask_path)
+            if base_bgr is None:
+                base_bgr = orig_bgr.copy()
 
-        base_bgr = (
-            cv2.imread(str(cleaned_path), cv2.IMREAD_COLOR)
-            if cleaned_path.exists()
-            else orig_bgr.copy()
-        )
-        if base_bgr is None:
-            base_bgr = orig_bgr.copy()
+            # Step 2: Clean strictly inside the newly positioned/sized box
+            h, w = base_bgr.shape[:2]
+            x1 = max(0, int(round(box.x)))
+            y1 = max(0, int(round(box.y)))
+            x2 = min(w, int(round(box.x + box.w)))
+            y2 = min(h, int(round(box.y + box.h)))
+            crop = base_bgr[y1:y2, x1:x2]
+            new_mask, _ = _estimate_ink_mask_in_crop(crop)
 
-        # Step 2: Clean strictly inside the newly positioned/sized box
-        h, w = base_bgr.shape[:2]
-        x1 = max(0, int(round(box.x)))
-        y1 = max(0, int(round(box.y)))
-        x2 = min(w, int(round(box.x + box.w)))
-        y2 = min(h, int(round(box.y + box.h)))
-        crop = base_bgr[y1:y2, x1:x2]
-        new_mask, _ = _estimate_ink_mask_in_crop(crop)
+            cleaned = self._inpainter.inpaint_region(base_bgr, box, mask=new_mask, mode=mode)
+            _write_png_atomic(cleaned_path, cleaned)
+            self._store_cleaned_pixels(project_id, page_id, orig_bgr, orig_path, cleaned, cleaned_path)
+            page.cleanedFile = cleaned_rel
 
-        cleaned = self._inpainter.inpaint_region(base_bgr, box, mask=new_mask, mode=mode)
-        cv2.imwrite(str(cleaned_path), cleaned, FAST_PNG_PARAMS)
-        self._store_cleaned_pixels(project_id, page_id, orig_bgr, orig_path, cleaned, cleaned_path)
-        page.cleanedFile = cleaned_rel
+            if target_reg is not None:
+                target_reg.box = box.model_copy()
+                target_reg.cleanedBox = box.model_copy()
+                # Save updated padded mask so future adjustments/restores stay accurate
+                mask_rel = target_reg.maskFile or f"masks/{target_reg.id}.png"
+                mask_path = project_store.resolve_asset_path(project_id, mask_rel)
+                mx1, my1 = max(0, x1 - 6), max(0, y1 - 6)
+                mx2, my2 = min(w, x2 + 6), min(h, y2 + 6)
+                padded_mask = np.zeros((max(1, my2 - my1), max(1, mx2 - mx1)), dtype=np.uint8)
+                mh, mw = new_mask.shape[:2]
+                paste_h = min(mh, max(0, y2 - y1))
+                paste_w = min(mw, max(0, x2 - x1))
+                if paste_h > 0 and paste_w > 0:
+                    padded_mask[
+                        y1 - my1 : y1 - my1 + paste_h,
+                        x1 - mx1 : x1 - mx1 + paste_w,
+                    ] = new_mask[:paste_h, :paste_w]
+                _write_png_atomic(mask_path, padded_mask)
+                target_reg.maskFile = mask_rel
 
-        if target_reg is not None:
-            target_reg.box = box.model_copy()
-            target_reg.cleanedBox = box.model_copy()
-            # Save updated padded mask so future adjustments/restores stay accurate
-            mask_rel = target_reg.maskFile or f"masks/{target_reg.id}.png"
-            mask_path = pdir / mask_rel
-            mx1, my1 = max(0, x1 - 6), max(0, y1 - 6)
-            mx2, my2 = min(w, x2 + 6), min(h, y2 + 6)
-            padded_mask = np.zeros((max(1, my2 - my1), max(1, mx2 - mx1)), dtype=np.uint8)
-            mh, mw = new_mask.shape[:2]
-            paste_h = min(mh, max(0, y2 - y1))
-            paste_w = min(mw, max(0, x2 - x1))
-            if paste_h > 0 and paste_w > 0:
-                padded_mask[
-                    y1 - my1 : y1 - my1 + paste_h,
-                    x1 - mx1 : x1 - mx1 + paste_w,
-                ] = new_mask[:paste_h, :paste_w]
-            cv2.imwrite(str(mask_path), padded_mask, FAST_PNG_PARAMS)
-            target_reg.maskFile = mask_rel
+                # Also run local OCR if englishText is empty (e.g., freshly drawn Add Box)
+                if not target_reg.englishText.strip():
+                    orig_crop = orig_bgr[y1:y2, x1:x2]
+                    ocr_res = self._ocr.recognize(orig_crop)
+                    target_reg.englishText = ocr_res.text
+                    target_reg.ocrConfidence = ocr_res.confidence
 
-            # Also run local OCR if englishText is empty (e.g., freshly drawn Add Box)
-            if not target_reg.englishText.strip():
-                orig_crop = orig_bgr[y1:y2, x1:x2]
-                ocr_res = self._ocr.recognize(orig_crop)
-                target_reg.englishText = ocr_res.text
-                target_reg.ocrConfidence = ocr_res.confidence
-
-        project_store.save_project(project)
-        project_store.invalidate_previews(project_id, cleaned_rel)
-        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
-        return page, u_depth, r_depth
+            project_store.save_project(project)
+            project_store.invalidate_previews(project_id, cleaned_rel)
+            u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+            return page, u_depth, r_depth
 
     def restore_region_art_only(
         self,
@@ -1511,41 +1621,42 @@ class PipelineOrchestrator:
         region_id: str,
     ) -> tuple[PageRecord, int, int]:
         """Restore original pixels under a region WITHOUT deleting the region or its Burmese text."""
-        project = project_store.load_project(project_id)
-        page = next((p for p in project.pages if p.id == page_id), None)
-        if not page:
-            raise FileNotFoundError(f"Page not found: {page_id}")
-        region = next((r for r in page.regions if r.id == region_id), None)
-        if not region:
-            raise FileNotFoundError(f"Region not found: {region_id}")
+        with project_store.project_lock(project_id):
+            project = project_store.load_project(project_id)
+            page = next((p for p in project.pages if p.id == page_id), None)
+            if not page:
+                raise FileNotFoundError(f"Page not found: {page_id}")
+            region = next((r for r in page.regions if r.id == region_id), None)
+            if not region:
+                raise FileNotFoundError(f"Region not found: {region_id}")
 
-        pdir = project_store.ensure_dirs(project_id)
-        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
-        orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
-        if orig_bgr is None:
-            raise RuntimeError("Failed to load original page image")
+            pdir = project_store.ensure_dirs(project_id)
+            orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+            orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+            if orig_bgr is None:
+                raise RuntimeError("Failed to load original page image")
 
-        if page.cleanedFile:
-            cleaned_path = pdir / page.cleanedFile
-            if cleaned_path.exists():
-                self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
-                old_box = region.cleanedBox or region.box
-                mask_path = (
-                    project_store.resolve_asset_path(project_id, region.maskFile)
-                    if region.maskFile
-                    else None
-                )
-                restore_region_from_original(orig_path, cleaned_path, old_box, mask_path)
-                # Also restore inside current box if user moved it slightly
-                if region.cleanedBox is not None:
-                    restore_region_from_original(orig_path, cleaned_path, region.box, None)
-                self._invalidate_pixel_cache(project_id, page_id)
-                project_store.invalidate_previews(project_id, page.cleanedFile)
+            if page.cleanedFile:
+                cleaned_path = project_store.resolve_asset_path(project_id, page.cleanedFile)
+                if cleaned_path.exists():
+                    self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+                    old_box = region.cleanedBox or region.box
+                    mask_path = (
+                        project_store.resolve_asset_path(project_id, region.maskFile)
+                        if region.maskFile
+                        else None
+                    )
+                    restore_region_from_original(orig_path, cleaned_path, old_box, mask_path)
+                    # Also restore inside current box if user moved it slightly
+                    if region.cleanedBox is not None:
+                        restore_region_from_original(orig_path, cleaned_path, region.box, None)
+                    self._invalidate_pixel_cache(project_id, page_id)
+                    project_store.invalidate_previews(project_id, page.cleanedFile)
 
-        region.cleanedBox = None
-        project_store.save_project(project)
-        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
-        return page, u_depth, r_depth
+            region.cleanedBox = None
+            project_store.save_project(project)
+            u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+            return page, u_depth, r_depth
 
     def restore_and_delete_region(
         self,
@@ -1554,33 +1665,34 @@ class PipelineOrchestrator:
         region_id: str,
     ) -> ProjectData:
         """Restore original pixels under a deleted region, keeping pixel cache, undo stack, and previews in sync."""
-        project = project_store.load_project(project_id)
-        page = next((p for p in project.pages if p.id == page_id), None)
-        if not page:
-            raise FileNotFoundError(f"Page not found: {page_id}")
-        region = next((r for r in page.regions if r.id == region_id), None)
-        if not region:
-            raise FileNotFoundError(f"Region not found: {region_id}")
+        with project_store.project_lock(project_id):
+            project = project_store.load_project(project_id)
+            page = next((p for p in project.pages if p.id == page_id), None)
+            if not page:
+                raise FileNotFoundError(f"Page not found: {page_id}")
+            region = next((r for r in page.regions if r.id == region_id), None)
+            if not region:
+                raise FileNotFoundError(f"Region not found: {region_id}")
 
-        if page.cleanedFile:
-            orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
-            cleaned_path = project_store.resolve_asset_path(project_id, page.cleanedFile)
-            if cleaned_path.exists():
-                orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
-                if orig_bgr is not None:
-                    self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
-                target_box = region.cleanedBox or region.box
-                mask_path = (
-                    project_store.resolve_asset_path(project_id, region.maskFile)
-                    if region.maskFile
-                    else None
-                )
-                restore_region_from_original(orig_path, cleaned_path, target_box, mask_path)
-                self._invalidate_pixel_cache(project_id, page_id)
-                project_store.invalidate_previews(project_id, page.cleanedFile)
+            if page.cleanedFile:
+                orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+                cleaned_path = project_store.resolve_asset_path(project_id, page.cleanedFile)
+                if cleaned_path.exists():
+                    orig_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+                    if orig_bgr is not None:
+                        self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+                    target_box = region.cleanedBox or region.box
+                    mask_path = (
+                        project_store.resolve_asset_path(project_id, region.maskFile)
+                        if region.maskFile
+                        else None
+                    )
+                    restore_region_from_original(orig_path, cleaned_path, target_box, mask_path)
+                    self._invalidate_pixel_cache(project_id, page_id)
+                    project_store.invalidate_previews(project_id, page.cleanedFile)
 
-        region.deleted = True
-        return project_store.save_project(project)
+            region.deleted = True
+            return project_store.save_project(project)
 
     def apply_manual_cleanup(
         self,
@@ -1592,103 +1704,104 @@ class PipelineOrchestrator:
         radius: float = 20.0,
         box: Optional[BoundingBox] = None,
     ) -> tuple[PageRecord, int, int]:
-        project = project_store.load_project(project_id)
-        page = next((p for p in project.pages if p.id == page_id), None)
-        if not page:
-            raise FileNotFoundError(f"Page not found: {page_id}")
+        with project_store.project_lock(project_id):
+            project = project_store.load_project(project_id)
+            page = next((p for p in project.pages if p.id == page_id), None)
+            if not page:
+                raise FileNotFoundError(f"Page not found: {page_id}")
 
-        pdir = project_store.ensure_dirs(project_id)
-        orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
-        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
-        cleaned_path = pdir / cleaned_rel
+            pdir = project_store.ensure_dirs(project_id)
+            orig_path = project_store.resolve_asset_path(project_id, page.originalFile)
+            cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+            cleaned_path = project_store.resolve_asset_path(project_id, cleaned_rel)
 
-        orig_bgr, base_bgr = self._load_page_pixels(project_id, page_id, orig_path, cleaned_path)
+            orig_bgr, base_bgr = self._load_page_pixels(project_id, page_id, orig_path, cleaned_path)
 
-        self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
+            self._push_cleanup_snapshot(project_id, page_id, cleaned_path, orig_bgr)
 
-        updated_bgr = apply_manual_cleanup(
-            orig_bgr=orig_bgr,
-            cleaned_bgr=base_bgr,
-            shape=shape,
-            mode=mode,
-            points=points,
-            radius=radius,
-            box=box,
-            inpainter=self._inpainter,
-        )
-        cv2.imwrite(str(cleaned_path), updated_bgr, FAST_PNG_PARAMS)
-        self._store_cleaned_pixels(
-            project_id, page_id, orig_bgr, orig_path, updated_bgr, cleaned_path
-        )
-        page.cleanedFile = cleaned_rel
-        project_store.save_project(project)
-        project_store.invalidate_previews(project_id, cleaned_rel)
-        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
-        return page, u_depth, r_depth
+            updated_bgr = apply_manual_cleanup(
+                orig_bgr=orig_bgr,
+                cleaned_bgr=base_bgr,
+                shape=shape,
+                mode=mode,
+                points=points,
+                radius=radius,
+                box=box,
+                inpainter=self._inpainter,
+            )
+            _write_png_atomic(cleaned_path, updated_bgr)
+            self._store_cleaned_pixels(
+                project_id, page_id, orig_bgr, orig_path, updated_bgr, cleaned_path
+            )
+            page.cleanedFile = cleaned_rel
+            project_store.save_project(project)
+            project_store.invalidate_previews(project_id, cleaned_rel)
+            u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+            return page, u_depth, r_depth
 
     def undo_manual_cleanup(self, project_id: str, page_id: str) -> tuple[PageRecord, int, int]:
-        project = project_store.load_project(project_id)
-        page = next((p for p in project.pages if p.id == page_id), None)
-        if not page:
-            raise FileNotFoundError(f"Page not found: {page_id}")
+        with project_store.project_lock(project_id):
+            project = project_store.load_project(project_id)
+            page = next((p for p in project.pages if p.id == page_id), None)
+            if not page:
+                raise FileNotFoundError(f"Page not found: {page_id}")
 
-        key = (project_id, page_id)
-        undo_stack = self._cleanup_undo.get(key) or []
-        if not undo_stack:
+            key = (project_id, page_id)
+            undo_stack = self._cleanup_undo.get(key) or []
+            if not undo_stack:
+                u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+                return page, u_depth, r_depth
+
+            cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+            cleaned_path = project_store.resolve_asset_path(project_id, cleaned_rel)
+
+            # Save current state onto Redo stack before restoring previous snapshot
+            if cleaned_path.exists():
+                redo_stack = self._cleanup_redo.setdefault(key, [])
+                redo_stack.append(cleaned_path.read_bytes())
+                if len(redo_stack) > 20:
+                    del redo_stack[:-20]
+
+            prev_bytes = undo_stack.pop()
+            _write_png_atomic(cleaned_path, prev_bytes)
+            self._invalidate_pixel_cache(project_id, page_id)
+            page.cleanedFile = cleaned_rel
+            project_store.save_project(project)
+            project_store.invalidate_previews(project_id, cleaned_rel)
             u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
             return page, u_depth, r_depth
-
-        pdir = project_store.ensure_dirs(project_id)
-        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
-        cleaned_path = pdir / cleaned_rel
-
-        # Save current state onto Redo stack before restoring previous snapshot
-        if cleaned_path.exists():
-            redo_stack = self._cleanup_redo.setdefault(key, [])
-            redo_stack.append(cleaned_path.read_bytes())
-            if len(redo_stack) > 20:
-                del redo_stack[:-20]
-
-        prev_bytes = undo_stack.pop()
-        cleaned_path.write_bytes(prev_bytes)
-        self._invalidate_pixel_cache(project_id, page_id)
-        page.cleanedFile = cleaned_rel
-        project_store.save_project(project)
-        project_store.invalidate_previews(project_id, cleaned_rel)
-        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
-        return page, u_depth, r_depth
 
     def redo_manual_cleanup(self, project_id: str, page_id: str) -> tuple[PageRecord, int, int]:
-        project = project_store.load_project(project_id)
-        page = next((p for p in project.pages if p.id == page_id), None)
-        if not page:
-            raise FileNotFoundError(f"Page not found: {page_id}")
+        with project_store.project_lock(project_id):
+            project = project_store.load_project(project_id)
+            page = next((p for p in project.pages if p.id == page_id), None)
+            if not page:
+                raise FileNotFoundError(f"Page not found: {page_id}")
 
-        key = (project_id, page_id)
-        redo_stack = self._cleanup_redo.get(key) or []
-        if not redo_stack:
+            key = (project_id, page_id)
+            redo_stack = self._cleanup_redo.get(key) or []
+            if not redo_stack:
+                u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
+                return page, u_depth, r_depth
+
+            cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
+            cleaned_path = project_store.resolve_asset_path(project_id, cleaned_rel)
+
+            # Save current state back onto Undo stack before re-applying Redo snapshot
+            if cleaned_path.exists():
+                undo_stack = self._cleanup_undo.setdefault(key, [])
+                undo_stack.append(cleaned_path.read_bytes())
+                if len(undo_stack) > 20:
+                    del undo_stack[:-20]
+
+            next_bytes = redo_stack.pop()
+            _write_png_atomic(cleaned_path, next_bytes)
+            self._invalidate_pixel_cache(project_id, page_id)
+            page.cleanedFile = cleaned_rel
+            project_store.save_project(project)
+            project_store.invalidate_previews(project_id, cleaned_rel)
             u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
             return page, u_depth, r_depth
-
-        pdir = project_store.ensure_dirs(project_id)
-        cleaned_rel = page.cleanedFile or f"cleaned/{page.id}.png"
-        cleaned_path = pdir / cleaned_rel
-
-        # Save current state back onto Undo stack before re-applying Redo snapshot
-        if cleaned_path.exists():
-            undo_stack = self._cleanup_undo.setdefault(key, [])
-            undo_stack.append(cleaned_path.read_bytes())
-            if len(undo_stack) > 20:
-                del undo_stack[:-20]
-
-        next_bytes = redo_stack.pop()
-        cleaned_path.write_bytes(next_bytes)
-        self._invalidate_pixel_cache(project_id, page_id)
-        page.cleanedFile = cleaned_rel
-        project_store.save_project(project)
-        project_store.invalidate_previews(project_id, cleaned_rel)
-        u_depth, r_depth = self.get_cleanup_history_depth(project_id, page_id)
-        return page, u_depth, r_depth
 
 
 orchestrator = PipelineOrchestrator()

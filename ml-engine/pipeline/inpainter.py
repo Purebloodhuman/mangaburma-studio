@@ -31,6 +31,8 @@ class HybridInpainter(BaseInpainter):
     def _ensure_lama(self):
         model_path = model_manager.get_model_path("lama_inpainter")
         if model_path is None:
+            self._lama_session = None
+            self._loaded_path = None
             return None
         path_str = str(model_path)
         if self._lama_session is None or self._loaded_path != path_str:

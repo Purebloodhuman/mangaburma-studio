@@ -248,11 +248,15 @@ export const PagesSidebar: React.FC = () => {
   }, []);
 
   const commitOrder = useCallback(async (ids: string[]) => {
-    const { project, setProjectFromServer, showToast } = useStudioStore.getState();
+    const { project, flushPendingSave, setProjectFromServer, showToast } =
+      useStudioStore.getState();
     if (!project) return;
     try {
+      await flushPendingSave();
       const updated = await engineApi.reorderPages(project.id, ids);
-      setProjectFromServer(updated);
+      if (useStudioStore.getState().project?.id === project.id) {
+        setProjectFromServer(updated);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to reorder pages", "error");
     }
@@ -291,15 +295,19 @@ export const PagesSidebar: React.FC = () => {
     [commitOrder]
   );
 
-  const handleDeletePage = useCallback((pageId: string) => {
-    const { project, setProjectFromServer, showToast } = useStudioStore.getState();
+  const handleDeletePage = useCallback(async (pageId: string) => {
+    const { project, flushPendingSave, setProjectFromServer, showToast } =
+      useStudioStore.getState();
     if (!project) return;
-    void engineApi
-      .deletePage(project.id, pageId)
-      .then((updated) => setProjectFromServer(updated, true))
-      .catch((err) =>
-        showToast(err instanceof Error ? err.message : "Failed to remove page", "error")
-      );
+    try {
+      await flushPendingSave();
+      const updated = await engineApi.deletePage(project.id, pageId);
+      if (useStudioStore.getState().project?.id === project.id) {
+        setProjectFromServer(updated, true, true);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to remove page", "error");
+    }
   }, []);
 
   const handleDragLeave = useCallback(() => setOverId(null), []);

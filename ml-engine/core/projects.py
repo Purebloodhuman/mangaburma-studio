@@ -6,12 +6,13 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -43,6 +44,16 @@ class ProjectStore:
         self.root.mkdir(parents=True, exist_ok=True)
         # mtime-keyed cache of ProjectSummary so Home screen doesn't re-parse every project.json
         self._summary_cache: dict[str, tuple[float, ProjectSummary]] = {}
+        self._locks_guard = threading.Lock()
+        self._project_locks: dict[str, threading.RLock] = {}
+
+    def project_lock(self, project_id: str) -> threading.RLock:
+        with self._locks_guard:
+            lock = self._project_locks.get(project_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._project_locks[project_id] = lock
+            return lock
 
     def project_dir(self, project_id: str) -> Path:
         safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id)
@@ -132,10 +143,17 @@ class ProjectStore:
                 os.replace(tmp, preview_path)
             except OSError:
                 if os.path.exists(tmp):
-                    os.unlink(tmp)
-                if preview_path.exists() and preview_path.stat().st_size > 100:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                if (
+                    preview_path.exists()
+                    and preview_path.stat().st_size > 100
+                    and preview_path.stat().st_mtime_ns > src_mtime_ns
+                ):
                     return preview_path
-                raise
+                return src_path
         return preview_path
 
     def invalidate_previews(self, project_id: str, rel_path: str) -> None:
@@ -145,7 +163,10 @@ class ProjectStore:
         prev_dir = pdir / "previews"
         if prev_dir.exists():
             for fp in prev_dir.glob(f"{safe_key}_*.webp"):
-                fp.unlink(missing_ok=True)
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def warm_project_previews(self, project_id: str, max_dim: int = 1600) -> None:
         """Background warmer: pre-generate thumbnails & <=1600px previews in parallel across 4 threads."""
@@ -181,20 +202,32 @@ class ProjectStore:
         return data
 
     def save_project(self, data: ProjectData) -> ProjectData:
-        pdir = self.ensure_dirs(data.id)
-        data.updatedAt = now_iso()
-        target = pdir / "project.json"
-        payload = data.model_dump_json(indent=2)
-        fd, tmp_path = tempfile.mkstemp(dir=str(pdir), prefix="project_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                fp.write(payload)
-            os.replace(tmp_path, target)
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
-        return data
+        with self.project_lock(data.id):
+            pdir = self.ensure_dirs(data.id)
+            data.updatedAt = now_iso()
+            target = pdir / "project.json"
+            payload = data.model_dump_json(indent=2)
+            fd, tmp_path = tempfile.mkstemp(dir=str(pdir), prefix="project_", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                    fp.write(payload)
+                os.replace(tmp_path, target)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            return data
+
+    def update_project(
+        self, project_id: str, mutator: Callable[[ProjectData], None]
+    ) -> ProjectData:
+        with self.project_lock(project_id):
+            project = self.load_project(project_id)
+            mutator(project)
+            return self.save_project(project)
 
     def load_project(self, project_id: str) -> ProjectData:
         path = self.project_json_path(project_id)
@@ -260,7 +293,7 @@ class ProjectStore:
         pdir = self.ensure_dirs(project_id)
         originals_dir = pdir / "originals"
 
-        extracted_images: list[tuple[str, bytes]] = []
+        extracted_images: list[tuple[str, str, bytes]] = []
         for raw_name, content in files:
             ext = Path(raw_name).suffix.lower()
             if ext in (".zip", ".cbz"):
@@ -274,14 +307,14 @@ class ProjectStore:
                     ]
                     members.sort(key=natural_sort_key)
                     for m in members:
-                        extracted_images.append((Path(m).name, zf.read(m)))
+                        extracted_images.append((f"{raw_name}/{m}", Path(m).name, zf.read(m)))
             elif ext in IMAGE_EXTENSIONS:
-                extracted_images.append((Path(raw_name).name, content))
+                extracted_images.append((raw_name.replace("\\", "/"), Path(raw_name).name, content))
 
         extracted_images.sort(key=lambda item: natural_sort_key(item[0]))
 
         start_idx = len(project.pages)
-        for offset, (filename, img_bytes) in enumerate(extracted_images):
+        for offset, (_sort_key, filename, img_bytes) in enumerate(extracted_images):
             page_id = uuid.uuid4().hex[:10]
             with Image.open(io.BytesIO(img_bytes)) as im:
                 pil_fmt = (im.format or "").upper()
@@ -365,7 +398,7 @@ class ProjectStore:
                 ]
                 children.sort(key=lambda c: natural_sort_key(str(c.relative_to(p))))
                 for child in children:
-                    collected.append((child.name, child.read_bytes()))
+                    collected.append((f"{p.name}/{child.relative_to(p).as_posix()}", child.read_bytes()))
             elif p.is_file():
                 ext = p.suffix.lower()
                 if ext in IMAGE_EXTENSIONS or ext in (".zip", ".cbz"):
@@ -380,40 +413,48 @@ class ProjectStore:
         return candidate
 
     def delete_page(self, project_id: str, page_id: str) -> ProjectData:
-        project = self.load_project(project_id)
-        remaining: list[PageRecord] = []
-        for page in project.pages:
-            if page.id == page_id:
-                for rel in [page.originalFile, page.cleanedFile, f"thumbs/{page.id}.webp"]:
-                    if rel:
-                        fp = self.resolve_asset_path(project_id, rel)
-                        if fp.exists():
-                            fp.unlink(missing_ok=True)
-                        self.invalidate_previews(project_id, rel)
-                for reg in page.regions:
-                    if reg.maskFile:
-                        mp = self.resolve_asset_path(project_id, reg.maskFile)
-                        if mp.exists():
-                            mp.unlink(missing_ok=True)
-                continue
-            remaining.append(page)
-        for idx, page in enumerate(remaining):
-            page.index = idx
-        project.pages = remaining
-        return self.save_project(project)
+        with self.project_lock(project_id):
+            project = self.load_project(project_id)
+            remaining: list[PageRecord] = []
+            for page in project.pages:
+                if page.id == page_id:
+                    for rel in [page.originalFile, page.cleanedFile, f"thumbs/{page.id}.webp"]:
+                        if rel:
+                            fp = self.resolve_asset_path(project_id, rel)
+                            if fp.exists():
+                                try:
+                                    fp.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            self.invalidate_previews(project_id, rel)
+                    for reg in page.regions:
+                        if reg.maskFile:
+                            mp = self.resolve_asset_path(project_id, reg.maskFile)
+                            if mp.exists():
+                                try:
+                                    mp.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                    continue
+                remaining.append(page)
+            for idx, page in enumerate(remaining):
+                page.index = idx
+            project.pages = remaining
+            return self.save_project(project)
 
     def reorder_pages(self, project_id: str, page_ids: list[str]) -> ProjectData:
-        project = self.load_project(project_id)
-        by_id = {p.id: p for p in project.pages}
-        ordered: list[PageRecord] = []
-        for pid in page_ids:
-            if pid in by_id:
-                ordered.append(by_id.pop(pid))
-        ordered.extend(by_id.values())
-        for idx, page in enumerate(ordered):
-            page.index = idx
-        project.pages = ordered
-        return self.save_project(project)
+        with self.project_lock(project_id):
+            project = self.load_project(project_id)
+            by_id = {p.id: p for p in project.pages}
+            ordered: list[PageRecord] = []
+            for pid in page_ids:
+                if pid in by_id:
+                    ordered.append(by_id.pop(pid))
+            ordered.extend(by_id.values())
+            for idx, page in enumerate(ordered):
+                page.index = idx
+            project.pages = ordered
+            return self.save_project(project)
 
 
 project_store = ProjectStore()

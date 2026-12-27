@@ -120,18 +120,31 @@ class OpenAICompatTranslator(BaseTranslator):
                 resp = await client.post(f"{base}/chat/completions", headers=headers, json=body)
                 if resp.status_code in (400, 422):
                     retry_body = dict(body)
-                    retry_body.pop("reasoning_effort", None)
-                    retry_body.pop("reasoning", None)
-                    retry_body["messages"] = [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ]
-                    if retry_body.get("response_format", {}).get("type") == "json_schema":
-                        retry_body["response_format"] = {"type": "json_object"}
-                    resp = await client.post(f"{base}/chat/completions", headers=headers, json=retry_body)
+                    had_reasoning = "reasoning_effort" in retry_body or "reasoning" in retry_body
+                    if had_reasoning:
+                        # Step 1: drop only reasoning flags while preserving page image & json_schema
+                        retry_body.pop("reasoning_effort", None)
+                        retry_body.pop("reasoning", None)
+                        resp = await client.post(
+                            f"{base}/chat/completions", headers=headers, json=retry_body
+                        )
                     if resp.status_code in (400, 422):
+                        # Step 2: drop page image & downgrade json_schema -> json_object
+                        retry_body["messages"] = [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ]
+                        if retry_body.get("response_format", {}).get("type") == "json_schema":
+                            retry_body["response_format"] = {"type": "json_object"}
+                        resp = await client.post(
+                            f"{base}/chat/completions", headers=headers, json=retry_body
+                        )
+                    if resp.status_code in (400, 422):
+                        # Step 3: drop response_format completely
                         retry_body.pop("response_format", None)
-                        resp = await client.post(f"{base}/chat/completions", headers=headers, json=retry_body)
+                        resp = await client.post(
+                            f"{base}/chat/completions", headers=headers, json=retry_body
+                        )
 
             if resp.status_code in RETRYABLE_HTTP_STATUSES:
                 raise RetryableAPIError(
@@ -155,7 +168,16 @@ class OpenAICompatTranslator(BaseTranslator):
             raw_text = (choices[0].get("message") or {}).get("content")
             if not raw_text:
                 raise RetryableAPIError(502, "Translator returned empty content")
-            parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
+            try:
+                parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
+            except ValueError as parse_exc:
+                if attempt_num <= max(1, config.maxRetries):
+                    raise RetryableAPIError(
+                        502,
+                        f"Malformed JSON output: {parse_exc}",
+                        retry_after_sec=1.0,
+                    )
+                raise
             quality_issues = find_translation_quality_issues(items, parsed_items)
             if quality_issues and state["quality_retries"] < 1 and attempt_num <= config.maxRetries:
                 state["quality_retries"] += 1
@@ -239,6 +261,11 @@ class OpenAICompatTranslator(BaseTranslator):
         try:
             async with httpx.AsyncClient(timeout=25.0) as client:
                 resp = await client.post(f"{base}/chat/completions", headers=headers, json=body)
+                if resp.status_code == 400 and "max_tokens" in body:
+                    retry_body = dict(body)
+                    retry_body.pop("max_tokens", None)
+                    retry_body["max_completion_tokens"] = 16
+                    resp = await client.post(f"{base}/chat/completions", headers=headers, json=retry_body)
             if resp.status_code >= 400:
                 return {"ok": False, "message": f"HTTP {resp.status_code}: {resp.text[:180]}"}
             return {"ok": True, "message": f"Connected to {config.provider} ({model})."}

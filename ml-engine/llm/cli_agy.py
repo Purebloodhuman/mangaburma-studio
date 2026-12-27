@@ -177,7 +177,14 @@ class AgyCLITranslator(BaseTranslator):
                     "(zero Thai/Lao/Ethiopic/Georgian/CJK characters, never truncate long notes):\n"
                     + bullet_list
                 )
-                fix_arg = fix_prompt if len(fix_prompt) <= 22000 else prompt_arg
+                if not is_win_shim and len(fix_prompt) <= 22000:
+                    fix_arg = fix_prompt
+                else:
+                    (scratch / "prompt.txt").write_text(fix_prompt, encoding="utf-8")
+                    fix_arg = (
+                        "Read prompt.txt in the current directory and translate every listed "
+                        "English manga region into pure Myanmar Unicode Burmese JSON matching the schema."
+                    )
                 retry_args = [
                     "-p",
                     fix_arg,

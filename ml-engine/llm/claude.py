@@ -103,14 +103,23 @@ class ClaudeTranslator(BaseTranslator):
                 )
                 if resp.status_code == 400 and ("thinking" in body or page_image_jpeg):
                     retry_body = dict(body)
-                    retry_body.pop("thinking", None)
-                    retry_body["max_tokens"] = 4096
-                    retry_body["messages"] = [{"role": "user", "content": user_prompt}]
-                    resp = await client.post(
-                        f"{ANTHROPIC_API_BASE}/messages",
-                        headers=self._headers(config.apiKey),
-                        json=retry_body,
-                    )
+                    if "thinking" in retry_body:
+                        # Step 1: drop only thinking while keeping the page image intact
+                        retry_body.pop("thinking", None)
+                        retry_body["max_tokens"] = 4096
+                        resp = await client.post(
+                            f"{ANTHROPIC_API_BASE}/messages",
+                            headers=self._headers(config.apiKey),
+                            json=retry_body,
+                        )
+                    if resp.status_code == 400 and page_image_jpeg:
+                        # Step 2: fall back to text-only if image payload is rejected
+                        retry_body["messages"] = [{"role": "user", "content": user_prompt}]
+                        resp = await client.post(
+                            f"{ANTHROPIC_API_BASE}/messages",
+                            headers=self._headers(config.apiKey),
+                            json=retry_body,
+                        )
 
             if resp.status_code in RETRYABLE_HTTP_STATUSES or resp.status_code == 529:
                 raise RetryableAPIError(
@@ -125,7 +134,16 @@ class ClaudeTranslator(BaseTranslator):
             raw_text = "\n".join(
                 b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
             ).strip()
-            parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
+            try:
+                parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
+            except ValueError as parse_exc:
+                if attempt_num <= max(1, config.maxRetries):
+                    raise RetryableAPIError(
+                        502,
+                        f"Malformed JSON output: {parse_exc}",
+                        retry_after_sec=1.0,
+                    )
+                raise
             quality_issues = find_translation_quality_issues(items, parsed_items)
             if quality_issues and state["quality_retries"] < 1 and attempt_num <= config.maxRetries:
                 state["quality_retries"] += 1
@@ -204,6 +222,8 @@ class ClaudeTranslator(BaseTranslator):
         from llm.base import _extract_json_object
 
         parsed = _extract_json_object(raw)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Claude Vision did not return a JSON object")
         return str(parsed.get("english", "")).strip(), normalize_myanmar_unicode(
             str(parsed.get("burmese", ""))
         )

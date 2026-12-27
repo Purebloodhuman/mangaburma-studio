@@ -37,10 +37,8 @@ export const ProjectHome: React.FC = () => {
     recentProjects,
     updateInfo,
     toggleTheme,
-    createAndOpenProject,
     openProject,
     deleteProject,
-    setProjectFromServer,
     setSettingsOpen,
     showToast,
   } = useStudioStore();
@@ -57,24 +55,57 @@ export const ProjectHome: React.FC = () => {
     .filter((c) => c.installed)
     .map((c) => c.command);
 
-  const handleCreateAndImportFiles = async (files: FileList | File[]) => {
-    const arr = Array.from(files);
-    if (!arr.length) return;
+  const createProjectWithImport = async (
+    title: string,
+    importer: (projectId: string) => Promise<import("@/types").ProjectData>,
+    successMsg: (count: number, name: string) => string
+  ) => {
     setBusy(true);
+    let createdId: string | null = null;
     try {
-      const inferredName =
-        newName.trim() ||
-        arr[0].name.replace(/\.(png|jpe?g|webp|bmp|zip|cbz)$/i, "") ||
-        "New Manga Chapter";
-      const proj = await createAndOpenProject(inferredName, direction);
-      const updated = await engineApi.uploadPages(proj.id, arr);
-      setProjectFromServer(updated, true);
-      showToast(`Imported ${updated.pages.length} page(s) into "${updated.name}".`, "success");
+      let created = await engineApi.createProject(title, direction);
+      createdId = created.id;
+      if (useStudioStore.getState().prefs.keepNamesInEnglish && !created.keepNamesInEnglish) {
+        created = await engineApi.saveProject({ ...created, keepNamesInEnglish: true });
+      }
+      const updated = await importer(created.id);
+      if (!updated.pages.length) {
+        await engineApi.deleteProject(created.id).catch(() => {});
+        showToast("No supported manga images were found to import.", "error");
+        return;
+      }
+      useStudioStore.setState({
+        project: updated,
+        activePageId: updated.pages[0]?.id || null,
+        selectedRegionId: null,
+        past: [],
+        future: [],
+        imageCacheBust: Date.now(),
+      });
+      void useStudioStore.getState().refreshProjects();
+      showToast(successMsg(updated.pages.length, updated.name), "success");
     } catch (err) {
+      if (createdId) {
+        await engineApi.deleteProject(createdId).catch(() => {});
+      }
       showToast(err instanceof Error ? err.message : "Failed to import manga pages", "error");
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleCreateAndImportFiles = async (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (!arr.length) return;
+    const inferredName =
+      newName.trim() ||
+      arr[0].name.replace(/\.(png|jpe?g|webp|bmp|zip|cbz)$/i, "") ||
+      "New Manga Chapter";
+    await createProjectWithImport(
+      inferredName,
+      (id) => engineApi.uploadPages(id, arr),
+      (count, name) => `Imported ${count} page(s) into "${name}".`
+    );
   };
 
   const handlePickNativeFiles = async () => {
@@ -84,19 +115,13 @@ export const ProjectHome: React.FC = () => {
     }
     const paths = await pickMangaFilesNative();
     if (!paths || !paths.length) return;
-    setBusy(true);
-    try {
-      const base = paths[0].split(/[\\/]/).pop() || "Manga Chapter";
-      const title = newName.trim() || base.replace(/\.(png|jpe?g|webp|bmp|zip|cbz)$/i, "");
-      const proj = await createAndOpenProject(title, direction);
-      const updated = await engineApi.importLocalPaths(proj.id, paths);
-      setProjectFromServer(updated, true);
-      showToast(`Imported ${updated.pages.length} page(s).`, "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to import files", "error");
-    } finally {
-      setBusy(false);
-    }
+    const base = paths[0].split(/[\\/]/).pop() || "Manga Chapter";
+    const title = newName.trim() || base.replace(/\.(png|jpe?g|webp|bmp|zip|cbz)$/i, "");
+    await createProjectWithImport(
+      title,
+      (id) => engineApi.importLocalPaths(id, paths),
+      (count) => `Imported ${count} page(s).`
+    );
   };
 
   const handlePickNativeFolder = async () => {
@@ -106,18 +131,12 @@ export const ProjectHome: React.FC = () => {
     }
     const folder = await pickFolderNative("Select Manga Chapter Folder");
     if (!folder) return;
-    setBusy(true);
-    try {
-      const title = newName.trim() || folder.split(/[\\/]/).pop() || "Manga Chapter";
-      const proj = await createAndOpenProject(title, direction);
-      const updated = await engineApi.importLocalPaths(proj.id, [folder]);
-      setProjectFromServer(updated, true);
-      showToast(`Imported ${updated.pages.length} page(s) from folder.`, "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to import folder", "error");
-    } finally {
-      setBusy(false);
-    }
+    const title = newName.trim() || folder.split(/[\\/]/).pop() || "Manga Chapter";
+    await createProjectWithImport(
+      title,
+      (id) => engineApi.importLocalPaths(id, [folder]),
+      (count) => `Imported ${count} page(s) from folder.`
+    );
   };
 
   return (

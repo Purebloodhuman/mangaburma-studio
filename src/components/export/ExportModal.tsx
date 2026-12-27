@@ -244,7 +244,7 @@ export const ExportModal: React.FC = () => {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast(`Downloaded ${a.download}`, "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to render page", "error");

@@ -49,14 +49,27 @@ export const App: React.FC = () => {
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (e.code === "KeyE" || e.key.toLowerCase() === "e") {
-          if (st.project && st.project.pages.length > 0 && !st.settingsOpen) {
+          if (
+            st.project &&
+            st.project.pages.length > 0 &&
+            !st.settingsOpen &&
+            !st.shortcutsOpen &&
+            !st.exportOpen
+          ) {
             e.preventDefault();
             st.setExportOpen(true);
             return;
           }
         }
         if (e.code === "KeyT" || e.key.toLowerCase() === "t") {
-          if (st.project && st.activePageId && !st.job.active && !st.settingsOpen && !st.exportOpen) {
+          if (
+            st.project &&
+            st.activePageId &&
+            !st.job.active &&
+            !st.settingsOpen &&
+            !st.exportOpen &&
+            !st.shortcutsOpen
+          ) {
             e.preventDefault();
             void st.startTranslation([st.activePageId]);
             return;
@@ -76,11 +89,15 @@ export const App: React.FC = () => {
 
       if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      const isMod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const k = e.key.toLowerCase();
+      const isZ = k === "z" || (e.code === "KeyZ" && !/^[a-z]$/i.test(e.key));
+      const isY = k === "y" || (e.code === "KeyY" && !/^[a-z]$/i.test(e.key));
+      if (isMod && isZ) {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+      } else if (isMod && isY) {
         e.preventDefault();
         redo();
       }

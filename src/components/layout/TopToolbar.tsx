@@ -84,8 +84,11 @@ export const TopToolbar: React.FC = () => {
       const paths = await pickMangaFilesNative();
       if (!paths?.length) return;
       try {
+        await useStudioStore.getState().flushPendingSave();
         const updated = await engineApi.importLocalPaths(projectId, paths);
-        setProjectFromServer(updated, true);
+        if (useStudioStore.getState().project?.id === projectId) {
+          setProjectFromServer(updated, true);
+        }
         showToast(`Added pages. Total: ${updated.pages.length}.`, "success");
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Failed to add pages", "error");
@@ -98,8 +101,11 @@ export const TopToolbar: React.FC = () => {
   const handleBrowserUpload = async (files: FileList | null) => {
     if (!files?.length) return;
     try {
+      await useStudioStore.getState().flushPendingSave();
       const updated = await engineApi.uploadPages(projectId, Array.from(files));
-      setProjectFromServer(updated, true);
+      if (useStudioStore.getState().project?.id === projectId) {
+        setProjectFromServer(updated, true);
+      }
       showToast(`Added ${files.length} file(s).`, "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to upload pages", "error");

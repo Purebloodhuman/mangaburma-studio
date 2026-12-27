@@ -276,6 +276,8 @@ class GeminiTranslator(BaseTranslator):
         if not config.apiKey:
             return {"ok": False, "message": "Enter a Gemini API key first."}
         model = (config.model or DEFAULT_GEMINI_MODEL).strip()
+        if model.startswith("models/"):
+            model = model.split("/", 1)[1]
         url = f"{GEMINI_API_BASE}/models/{model}:generateContent"
         headers = {"x-goog-api-key": config.apiKey, "Content-Type": "application/json"}
         body = {

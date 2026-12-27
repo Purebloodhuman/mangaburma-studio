@@ -51,6 +51,9 @@ export const SettingsModal: React.FC = () => {
     checkForUpdates,
     showToast,
   } = useStudioStore();
+  const effectiveKeepNames = useStudioStore((s) =>
+    s.project ? Boolean(s.project.keepNamesInEnglish) : Boolean(s.prefs.keepNamesInEnglish)
+  );
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckMsg, setUpdateCheckMsg] = useState<string | null>(null);
@@ -717,19 +720,19 @@ export const SettingsModal: React.FC = () => {
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={Boolean(prefs.keepNamesInEnglish)}
+                      aria-checked={effectiveKeepNames}
                       onClick={() =>
-                        useStudioStore.getState().setKeepNamesInEnglish(!prefs.keepNamesInEnglish)
+                        useStudioStore.getState().setKeepNamesInEnglish(!effectiveKeepNames)
                       }
                       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
-                        prefs.keepNamesInEnglish
+                        effectiveKeepNames
                           ? "bg-[var(--color-brand)] border-[var(--color-brand)]"
                           : "bg-[var(--color-primary)] border-[var(--color-border-strong)]"
                       }`}
                     >
                       <span
                         className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
-                          prefs.keepNamesInEnglish ? "translate-x-5" : "translate-x-1"
+                          effectiveKeepNames ? "translate-x-5" : "translate-x-1"
                         }`}
                       />
                     </button>

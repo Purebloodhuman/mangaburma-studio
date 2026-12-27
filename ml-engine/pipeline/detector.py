@@ -337,6 +337,8 @@ class ComicTextDetectorONNX(BaseDetector):
     def _ensure_session(self):
         model_path = model_manager.get_model_path("comic_text_detector")
         if model_path is None:
+            self._session = None
+            self._loaded_path = None
             return None
         path_str = str(model_path)
         if self._session is None or self._loaded_path != path_str:

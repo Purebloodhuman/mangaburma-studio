@@ -168,6 +168,8 @@ export const InteractiveCanvas: React.FC = () => {
   const [cleanUndoDepth, setCleanUndoDepth] = useState(0);
   const [cleanRedoDepth, setCleanRedoDepth] = useState(0);
   const [applyingCleanup, setApplyingCleanup] = useState(false);
+  const applyingCleanupRef = useRef(false);
+  applyingCleanupRef.current = applyingCleanup;
   const [pendingPreview, setPendingPreview] = useState<
     | { kind: "brush"; mode: CleanupMode; points: Array<{ x: number; y: number }>; diameter: number }
     | { kind: "rect"; mode: CleanupMode; box: BoundingBox }
@@ -388,6 +390,7 @@ export const InteractiveCanvas: React.FC = () => {
   }, [zoomMenuOpen]);
 
   useEffect(() => {
+    let cancelled = false;
     const st = useStudioStore.getState();
     const curProjId = st.project?.id ?? null;
     if (lastProjectIdRef.current !== curProjId) {
@@ -418,13 +421,18 @@ export const InteractiveCanvas: React.FC = () => {
         void engineApi
           .getCleanupHistory(st.project.id, pg.id)
           .then((h) => {
-            setCleanUndoDepth(h.undoDepth);
-            setCleanRedoDepth(h.redoDepth);
+            if (!cancelled) {
+              setCleanUndoDepth(h.undoDepth);
+              setCleanRedoDepth(h.redoDepth);
+            }
           })
           .catch(() => {});
       }
     }
-  }, [activePageId, projectId, fitToScreen]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activePageId, projectId, fitToScreen, commitViewportImmediate]);
 
   // Two-way sync: clicking a bubble card (#16) in the right panel smoothly pans & focuses
   // that exact bubble into view on the manga canvas.
@@ -489,39 +497,61 @@ export const InteractiveCanvas: React.FC = () => {
   }, []);
 
   const handleUndoCleanup = useCallback(async () => {
+    if (applyingCleanupRef.current) return;
     const st = useStudioStore.getState();
     const proj = st.project;
     const pid = st.activePageId;
     if (!proj || !pid) return;
+    applyingCleanupRef.current = true;
     setApplyingCleanup(true);
     try {
+      await st.flushPendingSave();
       const res = await engineApi.undoManualCleanup(proj.id, pid);
-      setCleanUndoDepth(res.undoDepth);
-      setCleanRedoDepth(res.redoDepth);
-      const nextPages = proj.pages.map((p) => (p.id === pid ? res.page : p));
-      st.setProjectFromServer({ ...proj, pages: nextPages }, true);
+      const latestSt = useStudioStore.getState();
+      const latestProj = latestSt.project;
+      if (!latestProj || latestProj.id !== proj.id) return;
+      if (latestSt.activePageId === pid) {
+        setCleanUndoDepth(res.undoDepth);
+        setCleanRedoDepth(res.redoDepth);
+      }
+      const nextPages = latestProj.pages.map((p) => (p.id === pid ? res.page : p));
+      latestSt.setProjectFromServer({ ...latestProj, pages: nextPages }, true);
     } catch (err) {
-      st.showToast(err instanceof Error ? err.message : "Nothing to undo.", "error");
+      useStudioStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : "Nothing to undo.", "error");
     } finally {
+      applyingCleanupRef.current = false;
       setApplyingCleanup(false);
     }
   }, []);
 
   const handleRedoCleanup = useCallback(async () => {
+    if (applyingCleanupRef.current) return;
     const st = useStudioStore.getState();
     const proj = st.project;
     const pid = st.activePageId;
     if (!proj || !pid) return;
+    applyingCleanupRef.current = true;
     setApplyingCleanup(true);
     try {
+      await st.flushPendingSave();
       const res = await engineApi.redoManualCleanup(proj.id, pid);
-      setCleanUndoDepth(res.undoDepth);
-      setCleanRedoDepth(res.redoDepth);
-      const nextPages = proj.pages.map((p) => (p.id === pid ? res.page : p));
-      st.setProjectFromServer({ ...proj, pages: nextPages }, true);
+      const latestSt = useStudioStore.getState();
+      const latestProj = latestSt.project;
+      if (!latestProj || latestProj.id !== proj.id) return;
+      if (latestSt.activePageId === pid) {
+        setCleanUndoDepth(res.undoDepth);
+        setCleanRedoDepth(res.redoDepth);
+      }
+      const nextPages = latestProj.pages.map((p) => (p.id === pid ? res.page : p));
+      latestSt.setProjectFromServer({ ...latestProj, pages: nextPages }, true);
     } catch (err) {
-      st.showToast(err instanceof Error ? err.message : "Nothing to redo.", "error");
+      useStudioStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : "Nothing to redo.", "error");
     } finally {
+      applyingCleanupRef.current = false;
       setApplyingCleanup(false);
     }
   }, []);
@@ -861,13 +891,25 @@ export const InteractiveCanvas: React.FC = () => {
       const st = useStudioStore.getState();
       if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
       if (st.canvasTool !== "clean_brush") return;
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === "z" && !e.shiftKey && cleanUndoDepth > 0) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const k = e.key.toLowerCase();
+      const isZ = k === "z" || (e.code === "KeyZ" && !/^[a-z]$/i.test(e.key));
+      const isY = k === "y" || (e.code === "KeyY" && !/^[a-z]$/i.test(e.key));
+      const wantsUndo = isZ && !e.shiftKey;
+      const wantsRedo = isY || (isZ && e.shiftKey);
+      if (!wantsUndo && !wantsRedo) return;
+      if (e.repeat || applyingCleanupRef.current) {
+        if ((wantsUndo && cleanUndoDepth > 0) || (wantsRedo && cleanRedoDepth > 0)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+        return;
+      }
+      if (wantsUndo && cleanUndoDepth > 0) {
         e.preventDefault();
         e.stopImmediatePropagation();
         void handleUndoCleanup();
-      } else if ((key === "y" || (key === "z" && e.shiftKey)) && cleanRedoDepth > 0) {
+      } else if (wantsRedo && cleanRedoDepth > 0) {
         e.preventDefault();
         e.stopImmediatePropagation();
         void handleRedoCleanup();
@@ -911,7 +953,9 @@ export const InteractiveCanvas: React.FC = () => {
     }
     if (cachedOrig || cachedClean) {
       setImgVersion((v) => v + 1);
-      setPendingPreview(null);
+      if (!cleanUrl || Boolean(cachedClean)) {
+        setPendingPreview(null);
+      }
     }
 
     const needsOrigFirst = !cleanUrl || compareMode === "original" || compareMode === "split" || peekOriginal;
@@ -1206,6 +1250,7 @@ export const InteractiveCanvas: React.FC = () => {
     }
     if (canvasTool === "clean_brush" && e.button === 0) {
       e.preventDefault();
+      if (applyingCleanupRef.current) return;
       const pt = clientToImageCoords(e.clientX, e.clientY);
       const effectiveMode: CleanupMode = e.altKey || altDown ? "restore" : cleanupMode;
       if (cleanupShape === "rect") {
@@ -1272,17 +1317,23 @@ export const InteractiveCanvas: React.FC = () => {
       const dy = (e.clientY - drag.startY) / zoomRef.current;
       const b = { ...drag.origBox };
       const minSize = 28;
-      if (drag.handle.includes("e")) b.w = Math.max(minSize, drag.origBox.w + dx);
-      if (drag.handle.includes("s")) b.h = Math.max(minSize, drag.origBox.h + dy);
+      if (drag.handle.includes("e")) {
+        b.w = Math.max(minSize, Math.min(page.width - drag.origBox.x, drag.origBox.w + dx));
+      }
+      if (drag.handle.includes("s")) {
+        b.h = Math.max(minSize, Math.min(page.height - drag.origBox.y, drag.origBox.h + dy));
+      }
       if (drag.handle.includes("w")) {
-        const nw = Math.max(minSize, drag.origBox.w - dx);
-        b.x = drag.origBox.x + (drag.origBox.w - nw);
-        b.w = nw;
+        const right = drag.origBox.x + drag.origBox.w;
+        const nx = Math.max(0, Math.min(right - minSize, drag.origBox.x + dx));
+        b.x = nx;
+        b.w = right - nx;
       }
       if (drag.handle.includes("n")) {
-        const nh = Math.max(minSize, drag.origBox.h - dy);
-        b.y = drag.origBox.y + (drag.origBox.h - nh);
-        b.h = nh;
+        const bottom = drag.origBox.y + drag.origBox.h;
+        const ny = Math.max(0, Math.min(bottom - minSize, drag.origBox.y + dy));
+        b.y = ny;
+        b.h = bottom - ny;
       }
       pendingBoxDragRef.current = { pageId: page.id, regionId: drag.regionId, box: b };
       if (!boxDragRafRef.current) {
@@ -1323,20 +1374,32 @@ export const InteractiveCanvas: React.FC = () => {
       box?: BoundingBox;
     }
   ) => {
+    if (applyingCleanupRef.current) return;
     const st = useStudioStore.getState();
     const proj = st.project;
-    if (!proj || !page) return;
+    const targetPageId = page?.id;
+    if (!proj || !targetPageId) return;
+    applyingCleanupRef.current = true;
     setApplyingCleanup(true);
     try {
-      const res = await engineApi.manualCleanup(proj.id, page.id, payload);
-      setCleanUndoDepth(res.undoDepth);
-      setCleanRedoDepth(res.redoDepth);
-      const nextPages = proj.pages.map((p) => (p.id === page.id ? res.page : p));
-      st.setProjectFromServer({ ...proj, pages: nextPages }, true);
+      await st.flushPendingSave();
+      const res = await engineApi.manualCleanup(proj.id, targetPageId, payload);
+      const latestSt = useStudioStore.getState();
+      const latestProj = latestSt.project;
+      if (!latestProj || latestProj.id !== proj.id) return;
+      if (latestSt.activePageId === targetPageId) {
+        setCleanUndoDepth(res.undoDepth);
+        setCleanRedoDepth(res.redoDepth);
+      }
+      const nextPages = latestProj.pages.map((p) => (p.id === targetPageId ? res.page : p));
+      latestSt.setProjectFromServer({ ...latestProj, pages: nextPages }, true);
     } catch (err) {
       setPendingPreview(null);
-      st.showToast(err instanceof Error ? err.message : "Manual cleanup failed", "error");
+      useStudioStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : "Manual cleanup failed", "error");
     } finally {
+      applyingCleanupRef.current = false;
       setApplyingCleanup(false);
     }
   };
@@ -1398,30 +1461,41 @@ export const InteractiveCanvas: React.FC = () => {
   const handleCleanSelected = async () => {
     const state = useStudioStore.getState();
     const proj = state.project;
-    if (!proj || !page || !selectedRegion || cleaningBox) return;
+    const targetPageId = page?.id;
+    if (!proj || !targetPageId || !selectedRegion || cleaningBox) return;
     setCleaningBox(true);
     try {
-      await engineApi.saveProject(proj);
+      await state.flushPendingSave();
+      const projToSave = useStudioStore.getState().project;
+      if (!projToSave || projToSave.id !== proj.id) return;
+      await engineApi.saveProject(projToSave);
       const res = await engineApi.cleanManualRegion(
         proj.id,
-        page.id,
+        targetPageId,
         selectedRegion.box,
         "auto",
         selectedRegion.id,
         true
       );
-      setCleanUndoDepth(res.undoDepth);
-      setCleanRedoDepth(res.redoDepth);
-      const nextPages = proj.pages.map((p) => (p.id === page.id ? res.page : p));
-      state.setProjectFromServer({ ...proj, pages: nextPages }, true);
-      state.showToast(
+      const latestSt = useStudioStore.getState();
+      const latestProj = latestSt.project;
+      if (!latestProj || latestProj.id !== proj.id) return;
+      if (latestSt.activePageId === targetPageId) {
+        setCleanUndoDepth(res.undoDepth);
+        setCleanRedoDepth(res.redoDepth);
+      }
+      const nextPages = latestProj.pages.map((p) => (p.id === targetPageId ? res.page : p));
+      latestSt.setProjectFromServer({ ...latestProj, pages: nextPages }, true);
+      latestSt.showToast(
         boxMovedFromCleaned
           ? "Restored old artwork and re-cleaned adjusted box."
           : "Re-cleaned text underneath selected box.",
         "success"
       );
     } catch (err) {
-      state.showToast(err instanceof Error ? err.message : "Failed to clean region", "error");
+      useStudioStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : "Failed to clean region", "error");
     } finally {
       setCleaningBox(false);
     }
@@ -1431,21 +1505,32 @@ export const InteractiveCanvas: React.FC = () => {
   const handleRestoreSelectedArt = async () => {
     const state = useStudioStore.getState();
     const proj = state.project;
-    if (!proj || !page || !selectedRegion) return;
+    const targetPageId = page?.id;
+    if (!proj || !targetPageId || !selectedRegion) return;
     setCleaningBox(true);
     try {
-      await engineApi.saveProject(proj);
-      const res = await engineApi.restoreRegionArt(proj.id, page.id, selectedRegion.id);
-      setCleanUndoDepth(res.undoDepth);
-      setCleanRedoDepth(res.redoDepth);
-      const nextPages = proj.pages.map((p) => (p.id === page.id ? res.page : p));
-      state.setProjectFromServer({ ...proj, pages: nextPages }, true);
-      state.showToast(
+      await state.flushPendingSave();
+      const projToSave = useStudioStore.getState().project;
+      if (!projToSave || projToSave.id !== proj.id) return;
+      await engineApi.saveProject(projToSave);
+      const res = await engineApi.restoreRegionArt(proj.id, targetPageId, selectedRegion.id);
+      const latestSt = useStudioStore.getState();
+      const latestProj = latestSt.project;
+      if (!latestProj || latestProj.id !== proj.id) return;
+      if (latestSt.activePageId === targetPageId) {
+        setCleanUndoDepth(res.undoDepth);
+        setCleanRedoDepth(res.redoDepth);
+      }
+      const nextPages = latestProj.pages.map((p) => (p.id === targetPageId ? res.page : p));
+      latestSt.setProjectFromServer({ ...latestProj, pages: nextPages }, true);
+      latestSt.showToast(
         "Restored original artwork under this box (kept Burmese text). Adjust box and click Re-Clean if needed.",
         "info"
       );
     } catch (err) {
-      state.showToast(err instanceof Error ? err.message : "Failed to restore artwork", "error");
+      useStudioStore
+        .getState()
+        .showToast(err instanceof Error ? err.message : "Failed to restore artwork", "error");
     } finally {
       setCleaningBox(false);
     }

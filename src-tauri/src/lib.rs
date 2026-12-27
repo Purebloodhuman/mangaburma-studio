@@ -4,7 +4,10 @@ mod sidecar;
 use sidecar::{EngineInfo, SidecarManager};
 use std::path::PathBuf;
 use std::process::Command;
-use tauri::{Manager, RunEvent, State};
+use tauri::{Manager, RunEvent};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
 fn resolve_data_dir(app: &tauri::AppHandle) -> PathBuf {
     app.path()
@@ -13,15 +16,17 @@ fn resolve_data_dir(app: &tauri::AppHandle) -> PathBuf {
 }
 
 #[tauri::command]
-fn get_engine_info(
-    app: tauri::AppHandle,
-    state: State<'_, SidecarManager>,
-) -> Result<EngineInfo, String> {
-    if let Some(info) = state.get_info() {
-        return Ok(info);
-    }
-    let data_dir = resolve_data_dir(&app);
-    state.start(data_dir)
+async fn get_engine_info(app: tauri::AppHandle) -> Result<EngineInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SidecarManager>();
+        if let Some(info) = state.get_info() {
+            return Ok(info);
+        }
+        let data_dir = resolve_data_dir(&app);
+        state.start(data_dir)
+    })
+    .await
+    .map_err(|e| format!("Sidecar task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -32,24 +37,32 @@ fn reveal_path(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let normalized = path.replace('/', "\\");
         if target.is_file() {
             Command::new("explorer")
-                .args(["/select,", &path])
+                .raw_arg(format!("/select,\"{}\"", normalized.replace('"', "")))
                 .spawn()
                 .map_err(|e| format!("Failed to open Explorer: {e}"))?;
         } else {
             Command::new("explorer")
-                .arg(&path)
+                .arg(&normalized)
                 .spawn()
                 .map_err(|e| format!("Failed to open Explorer: {e}"))?;
         }
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-R", &path])
-            .spawn()
-            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+        if target.is_file() {
+            Command::new("open")
+                .args(["-R", "--", &path])
+                .spawn()
+                .map_err(|e| format!("Failed to open Finder: {e}"))?;
+        } else {
+            Command::new("open")
+                .args(["--", &path])
+                .spawn()
+                .map_err(|e| format!("Failed to open Finder: {e}"))?;
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -77,15 +90,17 @@ pub fn run() {
     let sidecar = SidecarManager::new();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar)
         .setup(|app| {
-            let data_dir = resolve_data_dir(app.handle());
-            let manager = app.state::<SidecarManager>();
-            if let Err(err) = manager.start(data_dir) {
-                eprintln!("[MangaBurma] Warning: failed to auto-start ML engine: {err}");
-            }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let data_dir = resolve_data_dir(&handle);
+                let manager = handle.state::<SidecarManager>();
+                if let Err(err) = manager.start(data_dir) {
+                    eprintln!("[MangaBurma] Warning: failed to auto-start ML engine: {err}");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

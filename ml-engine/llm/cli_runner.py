@@ -148,9 +148,11 @@ async def run_cli_isolated(
     env["NO_COLOR"] = "1"
     env["TERM"] = "dumb"
 
-    cmd_exec: list[str]
+    cmd_exec: list[str] | str
     if sys.platform == "win32" and binary.lower().endswith((".cmd", ".bat")):
-        cmd_exec = ["cmd.exe", "/d", "/s", "/c", binary, *args]
+        # Wrap full command line in outer quotes for `cmd.exe /d /s /c "..."` so paths
+        # containing spaces (e.g. `Antigravity IDE\bin\agy.cmd`) + quoted args never break.
+        cmd_exec = f'cmd.exe /d /s /c "{subprocess.list2cmdline([binary, *args])}"'
     else:
         cmd_exec = [binary, *args]
 
@@ -217,8 +219,8 @@ async def run_cli_isolated(
                 timeout=timeout_sec,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for p in pending:
-                p.cancel()
+            if cancel_task in pending:
+                cancel_task.cancel()
             if cancel_task in done and comm_task not in done:
                 _abort_proc()
                 raise asyncio.CancelledError("CLI translation cancelled by user")
@@ -227,17 +229,17 @@ async def run_cli_isolated(
                 raise TimeoutError(f"CLI command timed out after {int(timeout_sec)}s")
             return comm_task.result()
         else:
-            try:
-                return await asyncio.wait_for(comm_task, timeout=timeout_sec)
-            except asyncio.TimeoutError:
+            done, _ = await asyncio.wait({comm_task}, timeout=timeout_sec)
+            if not done:
                 _abort_proc()
                 raise TimeoutError(f"CLI command timed out after {int(timeout_sec)}s")
+            return comm_task.result()
     finally:
         if comm_task is not None and not comm_task.done():
             _abort_proc()
             try:
-                await asyncio.wait_for(asyncio.shield(comm_task), timeout=3.0)
-            except Exception:
+                await asyncio.wait_for(comm_task, timeout=3.0)
+            except BaseException:
                 pass
         if owns_scratch:
             shutil.rmtree(work_dir, ignore_errors=True)

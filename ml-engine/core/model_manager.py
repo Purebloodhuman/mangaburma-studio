@@ -136,11 +136,16 @@ class ModelManager:
 
     def cancel_download(self, model_id: str) -> bool:
         state = self._states.get(model_id)
+        task = self._tasks.get(model_id)
+        cancelled = False
         if state and state.status == "downloading":
             state.cancel_event.set()
             state.status = "cancelled"
-            return True
-        return False
+            cancelled = True
+        if task and not task.done():
+            task.cancel()
+            cancelled = True
+        return cancelled
 
     async def delete_model(self, model_id: str) -> bool:
         spec = MODEL_SPECS.get(model_id)

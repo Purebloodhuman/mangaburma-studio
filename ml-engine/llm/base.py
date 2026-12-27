@@ -261,8 +261,8 @@ def parse_translation_response(
     for entry in raw_list:
         if not isinstance(entry, dict):
             continue
-        rid = str(entry.get("id", "")).strip()
-        burmese = normalize_myanmar_unicode(str(entry.get("burmese", "")))
+        rid = str(entry.get("id") or "").strip()
+        burmese = normalize_myanmar_unicode(str(entry.get("burmese") or ""))
         if rid:
             by_id[rid] = burmese
 
@@ -270,7 +270,7 @@ def parse_translation_response(
         TranslatedItem(id=rid, burmese=by_id.get(rid, ""))
         for rid in expected_ids
     ]
-    summary = str(obj.get("summary", "")).strip()
+    summary = str(obj.get("summary") or "").strip()
     return items, summary
 
 

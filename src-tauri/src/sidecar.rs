@@ -26,17 +26,25 @@ pub struct EngineInfo {
     pub ready: bool,
 }
 
+struct SidecarState {
+    child: Option<Child>,
+    info: Option<EngineInfo>,
+    stopping: bool,
+}
+
 pub struct SidecarManager {
-    child: Mutex<Option<Child>>,
-    info: Mutex<Option<EngineInfo>>,
+    state: Mutex<SidecarState>,
     start_lock: Mutex<()>,
 }
 
 impl SidecarManager {
     pub fn new() -> Self {
         Self {
-            child: Mutex::new(None),
-            info: Mutex::new(None),
+            state: Mutex::new(SidecarState {
+                child: None,
+                info: None,
+                stopping: false,
+            }),
             start_lock: Mutex::new(()),
         }
     }
@@ -47,8 +55,25 @@ impl SidecarManager {
             .lock()
             .map_err(|_| "Sidecar start lock poisoned".to_string())?;
 
-        if let Some(existing) = self.get_info() {
-            return Ok(existing);
+        {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "Sidecar state lock poisoned".to_string())?;
+            if st.stopping {
+                return Err("Application is shutting down".to_string());
+            }
+            if let Some(child) = st.child.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    st.child = None;
+                    st.info = None;
+                }
+            } else {
+                st.info = None;
+            }
+            if let (Some(existing), true) = (st.info.as_ref(), st.child.is_some()) {
+                return Ok(existing.clone());
+            }
         }
 
         std::fs::create_dir_all(&data_dir)
@@ -114,17 +139,20 @@ impl SidecarManager {
             .spawn()
             .map_err(|e| format!("Failed to launch ML engine sidecar: {e}"))?;
 
-        let ready = wait_for_port(&mut child, port, Duration::from_secs(35));
-        if !ready {
-            kill_child_tree(&mut child);
-            return Err(format!(
-                "ML engine sidecar exited or failed to bind 127.0.0.1:{port} within 35s"
-            ));
+        {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "Sidecar state lock poisoned".to_string())?;
+            if st.stopping {
+                drop(st);
+                kill_child_tree(&mut child);
+                return Err("Application is shutting down".to_string());
+            }
+            st.child = Some(child);
         }
 
-        if let Ok(mut guard) = self.child.lock() {
-            *guard = Some(child);
-        }
+        let ready = wait_for_port(&self.state, port, Duration::from_secs(35));
 
         let info = EngineInfo {
             base_url: format!("http://127.0.0.1:{port}"),
@@ -134,37 +162,60 @@ impl SidecarManager {
             ready: true,
         };
 
-        if let Ok(mut guard) = self.info.lock() {
-            *guard = Some(info.clone());
+        let mut maybe_kill: Option<Child> = None;
+        let result = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "Sidecar state lock poisoned".to_string())?;
+            if !ready || st.stopping || st.child.is_none() {
+                maybe_kill = st.child.take();
+                st.info = None;
+                Err(format!(
+                    "ML engine sidecar exited or failed to bind 127.0.0.1:{port} within 35s"
+                ))
+            } else {
+                st.info = Some(info.clone());
+                Ok(info)
+            }
+        };
+        if let Some(mut c) = maybe_kill {
+            kill_child_tree(&mut c);
         }
-
-        Ok(info)
+        result
     }
 
     pub fn get_info(&self) -> Option<EngineInfo> {
-        // Verify tracked sidecar child is still alive; if it exited, clear cached info so retry restarts it
-        if let Ok(mut child_guard) = self.child.lock() {
-            if let Some(child) = child_guard.as_mut() {
-                if let Ok(Some(_)) = child.try_wait() {
-                    *child_guard = None;
-                    if let Ok(mut info_guard) = self.info.lock() {
-                        *info_guard = None;
-                    }
+        let mut st = self.state.lock().ok()?;
+        if st.stopping {
+            return None;
+        }
+        match st.child.as_mut() {
+            Some(child) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    st.child = None;
+                    st.info = None;
                     return None;
                 }
+                st.info.clone()
+            }
+            None => {
+                st.info = None;
+                None
             }
         }
-        self.info.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn stop(&self) {
-        if let Ok(mut info_guard) = self.info.lock() {
-            *info_guard = None;
-        }
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                kill_child_tree(&mut child);
-            }
+        let maybe_child = if let Ok(mut st) = self.state.lock() {
+            st.stopping = true;
+            st.info = None;
+            st.child.take()
+        } else {
+            None
+        };
+        if let Some(mut child) = maybe_child {
+            kill_child_tree(&mut child);
         }
     }
 }
@@ -183,19 +234,29 @@ fn kill_child_tree(child: &mut Child) {
     }
     #[cfg(unix)]
     {
-        // Terminate the entire process group (uvicorn reloader + worker + any CLI subprocess)
+        // Terminate the entire process group (uvicorn reloader + worker + any CLI subprocess).
+        // Pass `--` before `-<pid>` so BSD/macOS and Linux `kill` never parse `-<pid>` as a flag.
         let pgid = format!("-{}", child.id());
         let _ = Command::new("kill")
-            .args(["-TERM", &pgid])
+            .args(["-s", "TERM", "--", &pgid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        thread::sleep(Duration::from_millis(120));
-        let _ = Command::new("kill")
-            .args(["-KILL", &pgid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut exited = false;
+        for _ in 0..6 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !exited {
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &pgid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -222,19 +283,32 @@ fn generate_session_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn wait_for_port(child: &mut Child, port: u16, timeout: Duration) -> bool {
+fn wait_for_port(state: &Mutex<SidecarState>, port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        // Abort immediately if the sidecar process crashed instead of freezing for 35s
-        if let Ok(Some(_)) = child.try_wait() {
-            return false;
-        }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            // Confirm our own child is still alive after TCP connect
-            if let Ok(Some(_)) = child.try_wait() {
+        // Abort immediately if shutting down or sidecar process crashed instead of freezing 35s
+        {
+            let Ok(mut st) = state.lock() else {
+                return false;
+            };
+            if st.stopping {
                 return false;
             }
-            return true;
+            match st.child.as_mut() {
+                Some(child) => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            let Ok(mut st) = state.lock() else {
+                return false;
+            };
+            return !st.stopping
+                && matches!(st.child.as_mut().map(|c| c.try_wait()), Some(Ok(None)));
         }
         thread::sleep(Duration::from_millis(150));
     }

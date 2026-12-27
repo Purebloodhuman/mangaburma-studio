@@ -343,16 +343,20 @@ export const RightInspector: React.FC = () => {
   // Global keyboard shortcut: Ctrl+H opens Find & Replace (page flip handled centrally in InteractiveCanvas)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.code === "KeyH" || e.key.toLowerCase() === "h")) {
+      const st = useStudioStore.getState();
+      if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyH" || e.key.toLowerCase() === "h")) {
         e.preventDefault();
         setRightTab("translations");
         setFindOpen((v) => !v);
       } else if (e.key === "Escape" && findOpen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setFindOpen(false);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [setRightTab, findOpen]);
 
   // Keyboard-first Tab / Shift+Tab bubble-to-bubble proofreading
@@ -452,7 +456,7 @@ export const RightInspector: React.FC = () => {
 
   const handleRegionChange = useCallback(
     (pageId: string, regionId: string, patch: Partial<TextRegion>) => {
-      updateRegion(pageId, regionId, patch, false);
+      updateRegion(pageId, regionId, patch, true);
     },
     [updateRegion]
   );

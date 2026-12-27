@@ -25,7 +25,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
-export const APP_VERSION = "0.1.5";
+export const APP_VERSION = "0.1.6";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -139,10 +139,25 @@ function persistPrefs(prefs: SavedProviderPrefs) {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+const inFlightSaves = new Map<string, Promise<ProjectData | null>>();
+let activeJobEventSource: EventSource | null = null;
 const seriesSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let lastUndoCoalesceKey: string | null = null;
 let lastUndoCoalesceAt = 0;
-const UNDO_COALESCE_MS = 450;
+const UNDO_COALESCE_MS = 750;
+
+function trackSaveProject(proj: ProjectData): Promise<ProjectData | null> {
+  const p = engineApi
+    .saveProject(proj)
+    .catch(() => null)
+    .finally(() => {
+      if (inFlightSaves.get(proj.id) === p) {
+        inFlightSaves.delete(proj.id);
+      }
+    });
+  inFlightSaves.set(proj.id, p);
+  return p;
+}
 
 interface JobProgressState {
   active: boolean;
@@ -224,8 +239,13 @@ interface StudioState {
   showToast: (text: string, type?: "info" | "success" | "error") => void;
 
   // Project mutations (with undo + debounced autosave)
+  flushPendingSave: () => Promise<void>;
   applyProjectMutation: (mutator: (draft: ProjectData) => void, recordUndo?: boolean) => void;
-  setProjectFromServer: (project: ProjectData, bumpCache?: boolean) => void;
+  setProjectFromServer: (
+    project: ProjectData,
+    bumpCache?: boolean,
+    clearHistory?: boolean
+  ) => void;
   undo: () => void;
   redo: () => void;
   updateRegion: (pageId: string, regionId: string, patch: Partial<TextRegion>, recordUndo?: boolean) => void;
@@ -392,7 +412,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   createAndOpenProject: async (name, direction = "rtl") => {
-    const project = await engineApi.createProject(name, direction);
+    const keepNames = Boolean(get().prefs.keepNamesInEnglish);
+    let project = await engineApi.createProject(name, direction);
+    if (keepNames && !project.keepNamesInEnglish) {
+      project = await engineApi.saveProject({ ...project, keepNamesInEnglish: true });
+    }
     set({
       project,
       activePageId: project.pages[0]?.id || null,
@@ -405,12 +429,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   openProject: async (projectId) => {
-    const prev = get().project;
-    if (saveTimer && prev) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-      await engineApi.saveProject(prev).catch(() => {});
-    }
+    await get().flushPendingSave();
     const project = await engineApi.getProject(projectId);
     set({
       project,
@@ -424,10 +443,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   closeProject: () => {
     const prev = get().project;
+    const hadPending = Boolean(saveTimer && prev);
     if (saveTimer && prev) {
       clearTimeout(saveTimer);
       saveTimer = null;
-      void engineApi.saveProject(prev).catch(() => {});
     }
     set({
       project: null,
@@ -436,13 +455,26 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       past: [],
       future: [],
     });
-    void get().refreshProjects();
+    if (hadPending && prev) {
+      void trackSaveProject(prev).finally(() => {
+        void get().refreshProjects();
+      });
+    } else {
+      void get().refreshProjects();
+    }
   },
 
   deleteProject: async (projectId) => {
+    if (get().project?.id === projectId && saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (inFlightSaves.has(projectId)) {
+      await inFlightSaves.get(projectId);
+    }
     await engineApi.deleteProject(projectId);
     if (get().project?.id === projectId) {
-      set({ project: null, activePageId: null, selectedRegionId: null });
+      set({ project: null, activePageId: null, selectedRegionId: null, past: [], future: [] });
     }
     await get().refreshProjects();
   },
@@ -503,13 +535,33 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }, 3600);
   },
 
-  setProjectFromServer: (project, bumpCache = false) => {
+  flushPendingSave: async () => {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const latest = get().project;
+    if (latest) {
+      await engineApi.saveProject(latest).catch(() => {});
+    }
+  },
+
+  setProjectFromServer: (project, bumpCache = false, clearHistory = false) => {
+    if (clearHistory) {
+      lastUndoCoalesceKey = null;
+    }
     set((s) => {
       const stillHasPage = project.pages.some((p) => p.id === s.activePageId);
+      const nextActivePageId = stillHasPage ? s.activePageId : project.pages[0]?.id || null;
+      const activePg = project.pages.find((p) => p.id === nextActivePageId);
+      const stillHasRegion =
+        Boolean(s.selectedRegionId) &&
+        Boolean(activePg?.regions.some((r) => r.id === s.selectedRegionId && !r.deleted));
       return {
         project,
-        activePageId: stillHasPage ? s.activePageId : project.pages[0]?.id || null,
+        activePageId: nextActivePageId,
+        selectedRegionId: stillHasRegion ? s.selectedRegionId : null,
         imageCacheBust: bumpCache ? Date.now() : s.imageCacheBust,
+        ...(clearHistory ? { past: [], future: [] } : {}),
       };
     });
   },
@@ -539,6 +591,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   undo: () => {
     const { past, project, future } = get();
     if (!past.length || !project) return;
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     lastUndoCoalesceKey = null;
     const prev = past[past.length - 1];
     set({
@@ -552,6 +608,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   redo: () => {
     const { future, project, past } = get();
     if (!future.length || !project) return;
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     lastUndoCoalesceKey = null;
     const next = future[0];
     set({
@@ -609,13 +669,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   commitRegionBoxDrag: (pageId, regionId, origBox, finalBox) => {
-    const moved =
-      Math.abs(finalBox.x - origBox.x) > 0.01 ||
-      Math.abs(finalBox.y - origBox.y) > 0.01 ||
-      Math.abs(finalBox.w - origBox.w) > 0.01 ||
-      Math.abs(finalBox.h - origBox.h) > 0.01;
-    if (!moved) return;
-
     const current = get().project;
     if (!current) return;
     const pageIdx = current.pages.findIndex((p) => p.id === pageId);
@@ -623,6 +676,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const page = current.pages[pageIdx];
     const regIdx = page.regions.findIndex((r) => r.id === regionId);
     if (regIdx === -1) return;
+
+    const moved =
+      Math.abs(finalBox.x - origBox.x) > 0.01 ||
+      Math.abs(finalBox.y - origBox.y) > 0.01 ||
+      Math.abs(finalBox.w - origBox.w) > 0.01 ||
+      Math.abs(finalBox.h - origBox.h) > 0.01;
+    if (!moved) {
+      // If an earlier rAF frame moved the box before the user dragged back to origBox,
+      // snap the store back to origBox without pushing a no-op undo snapshot or saving.
+      const curBox = page.regions[regIdx].box;
+      const drifted =
+        Math.abs(curBox.x - origBox.x) > 0.01 ||
+        Math.abs(curBox.y - origBox.y) > 0.01 ||
+        Math.abs(curBox.w - origBox.w) > 0.01 ||
+        Math.abs(curBox.h - origBox.h) > 0.01;
+      if (drifted) {
+        const nextRegion = { ...page.regions[regIdx], box: { ...origBox } };
+        const nextRegions = page.regions.slice();
+        nextRegions[regIdx] = nextRegion;
+        const nextPage = { ...page, regions: nextRegions };
+        const nextPages = current.pages.slice();
+        nextPages[pageIdx] = nextPage;
+        set({ project: { ...current, pages: nextPages } });
+      }
+      return;
+    }
 
     // Snapshot the PRE-drag box into `past` so Ctrl+Z returns the box to origBox
     const prevSnapshot = cloneProject(current);
@@ -853,17 +932,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     // If the page has a cleaned layer, flush pending edits first so backend doesn't overwrite them
     if (page?.cleanedFile) {
       try {
-        if (saveTimer) {
-          clearTimeout(saveTimer);
-          saveTimer = null;
-          await engineApi.saveProject(proj);
-        }
+        await get().flushPendingSave();
+        const latestBeforeDelete = get().project;
+        if (!latestBeforeDelete || latestBeforeDelete.id !== proj.id) return;
+        const prevSnapshot = cloneProject(latestBeforeDelete);
         const updated = await engineApi.restoreRegion(proj.id, pageId, regionId);
-        set({
+        if (get().project?.id !== proj.id) return;
+        lastUndoCoalesceKey = null;
+        set((s) => ({
           project: updated,
           selectedRegionId: null,
           imageCacheBust: Date.now(),
-        });
+          past: [...s.past.slice(-39), prevSnapshot],
+          future: [],
+        }));
         get().showToast("Removed text box and restored original artwork.", "info");
         return;
       } catch {
@@ -882,6 +964,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   togglePageExcluded: (pageId) => {
     const current = get().project;
     if (!current) return;
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     const idx = current.pages.findIndex((p) => p.id === pageId);
     if (idx === -1) return;
     const target = current.pages[idx];
@@ -962,6 +1048,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   deleteSeriesGlossary: async (seriesId) => {
+    const pending = seriesSaveTimers.get(seriesId);
+    if (pending) {
+      clearTimeout(pending);
+      seriesSaveTimers.delete(seriesId);
+    }
     await engineApi.deleteSeriesGlossary(seriesId);
     set((s) => ({
       seriesGlossaries: s.seriesGlossaries.filter((item) => item.id !== seriesId),
@@ -1005,9 +1096,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         for (const r of pg.regions) {
           if (r.deleted) continue;
           if (opts.field === "burmese") {
-            r.burmeseText = r.burmeseText.replace(regex, replaceWith);
+            r.burmeseText = r.burmeseText.replace(regex, () => replaceWith);
           } else {
-            r.englishText = r.englishText.replace(regex, replaceWith);
+            r.englishText = r.englishText.replace(regex, () => replaceWith);
           }
         }
       }
@@ -1105,25 +1196,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   startTranslation: async (pageIds, retranslateOnly = false) => {
+    if (get().job.active) return;
     const project = get().project;
     if (!project || !pageIds.length) return;
-
-    // Flush any unsaved local edits before starting backend pipeline
-    await engineApi.saveProject(project);
-    const translator = await get().buildActiveTranslatorConfig();
-
-    const meta = get().providers.find((p) => p.id === translator.provider);
-    if (meta?.requiresApiKey && !translator.apiKey) {
-      get().showToast(`Add your ${meta.name} API key in Settings first.`, "error");
-      set({ settingsOpen: true, settingsTab: "providers" });
-      return;
-    }
 
     set({
       job: {
         active: true,
         jobId: null,
-        message: "Starting translation pipeline...",
+        message: "Preparing translation...",
         stage: "init",
         completed: 0,
         total: pageIds.length,
@@ -1132,6 +1213,52 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
 
     try {
+      // Flush any unsaved local edits before starting backend pipeline
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      await engineApi.saveProject(project);
+      const translator = await get().buildActiveTranslatorConfig();
+
+      if (get().project?.id !== project.id) {
+        set({
+          job: {
+            active: false,
+            jobId: null,
+            message: "",
+            stage: "",
+            completed: 0,
+            total: 0,
+            error: null,
+          },
+        });
+        return;
+      }
+
+      const meta = get().providers.find((p) => p.id === translator.provider);
+      if (meta?.requiresApiKey && !translator.apiKey) {
+        set({
+          job: {
+            active: false,
+            jobId: null,
+            message: "",
+            stage: "",
+            completed: 0,
+            total: 0,
+            error: null,
+          },
+          settingsOpen: true,
+          settingsTab: "providers",
+        });
+        get().showToast(`Add your ${meta.name} API key in Settings first.`, "error");
+        return;
+      }
+
+      set((s) => ({
+        job: { ...s.job, message: "Starting translation pipeline..." },
+      }));
+
       const { jobId } = await engineApi.startTranslateJob(
         project.id,
         pageIds,
@@ -1139,6 +1266,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         retranslateOnly
       );
       set((s) => ({ job: { ...s.job, jobId } }));
+
+      if (activeJobEventSource) {
+        activeJobEventSource.close();
+        activeJobEventSource = null;
+      }
 
       const es = engineApi.subscribeJobEvents(
         jobId,
@@ -1154,8 +1286,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             }));
           } else if (type === "page_done") {
             if (get().project?.id === project.id) {
-              const refreshed = await engineApi.getProject(project.id);
-              if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id).catch(() => null);
+              if (refreshed && get().project?.id === project.id) {
                 get().setProjectFromServer(refreshed, true);
               }
             }
@@ -1187,9 +1319,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().showToast(String(ev.message || "A page failed to translate."), "error");
           } else if (type === "complete") {
             es.close();
+            if (activeJobEventSource === es) activeJobEventSource = null;
             if (get().project?.id === project.id) {
-              const refreshed = await engineApi.getProject(project.id);
-              if (get().project?.id === project.id) {
+              const refreshed = await engineApi.getProject(project.id).catch(() => null);
+              if (refreshed && get().project?.id === project.id) {
                 get().setProjectFromServer(refreshed, true);
               }
             }
@@ -1207,6 +1340,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().showToast(String(ev.message || "Translation complete!"), "success");
           } else if (type === "cancelled") {
             es.close();
+            if (activeJobEventSource === es) activeJobEventSource = null;
             if (get().project?.id === project.id) {
               const refreshed = await engineApi.getProject(project.id).catch(() => null);
               if (refreshed && get().project?.id === project.id) {
@@ -1219,6 +1353,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().showToast("Translation cancelled.", "info");
           } else if (type === "error") {
             es.close();
+            if (activeJobEventSource === es) activeJobEventSource = null;
             const errText = String(ev.message || "Translation failed.");
             set((s) => ({
               job: { ...s.job, active: false, jobId: null, error: errText, message: errText },
@@ -1234,13 +1369,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         },
         () => {
           es.close();
-          if (get().job.active) {
+          if (activeJobEventSource === es) activeJobEventSource = null;
+          if (get().job.jobId === jobId && get().job.active) {
             set((s) => ({
-              job: { ...s.job, active: false, error: "Connection to engine lost." },
+              job: {
+                ...s.job,
+                active: false,
+                jobId: null,
+                error: "Connection to engine lost.",
+                message: "Connection to engine lost.",
+              },
             }));
+            get().showToast("Connection to engine lost.", "error");
           }
         }
       );
+      activeJobEventSource = es;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({
