@@ -5,6 +5,8 @@ import {
   ArrowsMerge,
   ArrowsOutSimple,
   Broom,
+  CornersIn,
+  CornersOut,
   Cursor,
   Eraser,
   Eye,
@@ -15,9 +17,12 @@ import {
   PlusSquare,
   Scissors,
   Selection,
+  SidebarSimple,
+  SpinnerGap,
   SplitHorizontal,
   Trash,
 } from "@phosphor-icons/react";
+import { getRegionQaIssues } from "@/lib/qa/regionQa";
 import {
   computePageDialogueFontSize,
   drawTextRegion,
@@ -87,7 +92,7 @@ type DragAction =
   | {
       kind: "resize";
       regionId: string;
-      handle: "nw" | "ne" | "sw" | "se";
+      handle: "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w";
       startX: number;
       startY: number;
       origBox: BoundingBox;
@@ -98,6 +103,7 @@ type DragAction =
 
 export const InteractiveCanvas: React.FC = () => {
   const projectId = useStudioStore((s) => s.project?.id ?? null);
+  const theme = useStudioStore((s) => s.theme);
   const activePageId = useStudioStore((s) => s.activePageId);
   const page = useStudioStore((s) =>
     s.project?.pages.find((p) => p.id === s.activePageId) ?? null
@@ -124,6 +130,14 @@ export const InteractiveCanvas: React.FC = () => {
   const commitRegionBoxDrag = useStudioStore((s) => s.commitRegionBoxDrag);
   const addManualRegion = useStudioStore((s) => s.addManualRegion);
   const deleteRegionWithRestore = useStudioStore((s) => s.deleteRegionWithRestore);
+  const leftSidebarCollapsed = useStudioStore((s) => s.leftSidebarCollapsed);
+  const rightSidebarCollapsed = useStudioStore((s) => s.rightSidebarCollapsed);
+  const toggleLeftSidebar = useStudioStore((s) => s.toggleLeftSidebar);
+  const toggleRightSidebar = useStudioStore((s) => s.toggleRightSidebar);
+  const toggleZenCanvas = useStudioStore((s) => s.toggleZenCanvas);
+  const projectKeepNames = useStudioStore((s) =>
+    Boolean(s.project?.keepNamesInEnglish ?? s.prefs.keepNamesInEnglish)
+  );
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -181,6 +195,15 @@ export const InteractiveCanvas: React.FC = () => {
     () => (page?.regions || []).filter((r) => !r.deleted),
     [page?.regions]
   );
+  const errorRegionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of visibleRegions) {
+      if (getRegionQaIssues(r, projectKeepNames).some((i) => i.severity === "error")) {
+        set.add(r.id);
+      }
+    }
+    return set;
+  }, [visibleRegions, projectKeepNames]);
   const selectedRegion = useMemo(
     () => visibleRegions.find((r) => r.id === selectedRegionId) || null,
     [visibleRegions, selectedRegionId]
@@ -227,6 +250,26 @@ export const InteractiveCanvas: React.FC = () => {
   const bufferW = page ? Math.max(1, Math.round(page.width * previewScale)) : 1;
   const bufferH = page ? Math.max(1, Math.round(page.height * previewScale)) : 1;
 
+  const clampPan = useCallback(
+    (px: number, py: number, z: number): { x: number; y: number } => {
+      if (!page || !containerRef.current) return { x: px, y: py };
+      const stageW = containerRef.current.clientWidth;
+      const stageH = containerRef.current.clientHeight;
+      if (stageW <= 0 || stageH <= 0) return { x: px, y: py };
+      const scaledW = page.width * z;
+      const scaledH = page.height * z;
+      const keepX = Math.min(80, scaledW * 0.5);
+      const keepY = Math.min(80, scaledH * 0.5);
+      const maxPanX = Math.max(0, (stageW + scaledW) / 2 - keepX);
+      const maxPanY = Math.max(0, (stageH + scaledH) / 2 - keepY);
+      return {
+        x: Math.max(-maxPanX, Math.min(maxPanX, px)),
+        y: Math.max(-maxPanY, Math.min(maxPanY, py)),
+      };
+    },
+    [page?.width, page?.height]
+  );
+
   const commitViewportImmediate = useCallback(
     (nextZoom?: number, nextPan?: { x: number; y: number }) => {
       if (viewportRafRef.current) {
@@ -234,25 +277,30 @@ export const InteractiveCanvas: React.FC = () => {
         viewportRafRef.current = 0;
       }
       pendingViewportRef.current = null;
+      const effZoom = nextZoom ?? zoomRef.current;
       if (nextZoom !== undefined) {
         zoomRef.current = nextZoom;
         setZoom(nextZoom);
       }
       if (nextPan !== undefined) {
-        panRef.current = nextPan;
-        setPan(nextPan);
+        const clamped = clampPan(nextPan.x, nextPan.y, effZoom);
+        panRef.current = clamped;
+        setPan(clamped);
       }
     },
-    []
+    [clampPan]
   );
 
   const scheduleViewportUpdate = useCallback(
     (nextZoom?: number, nextPan?: { x: number; y: number }) => {
+      const effZoom = nextZoom ?? zoomRef.current;
+      const clampedPan =
+        nextPan !== undefined ? clampPan(nextPan.x, nextPan.y, effZoom) : undefined;
       if (nextZoom !== undefined) zoomRef.current = nextZoom;
-      if (nextPan !== undefined) panRef.current = nextPan;
+      if (clampedPan !== undefined) panRef.current = clampedPan;
       pendingViewportRef.current = {
         zoom: nextZoom ?? pendingViewportRef.current?.zoom,
-        pan: nextPan ?? pendingViewportRef.current?.pan,
+        pan: clampedPan ?? pendingViewportRef.current?.pan,
       };
       if (viewportRafRef.current) return;
       viewportRafRef.current = requestAnimationFrame(() => {
@@ -264,7 +312,7 @@ export const InteractiveCanvas: React.FC = () => {
         if (pending.pan !== undefined) setPan(pending.pan);
       });
     },
-    []
+    [clampPan]
   );
 
   useEffect(() => {
@@ -297,6 +345,8 @@ export const InteractiveCanvas: React.FC = () => {
           x: dx - (dx - curPan.x) * ratio,
           y: dy - (dy - curPan.y) * ratio,
         };
+      } else {
+        nextPan = panRef.current;
       }
       scheduleViewportUpdate(nextZoom, nextPan);
     },
@@ -335,23 +385,34 @@ export const InteractiveCanvas: React.FC = () => {
 
   const focusBurmeseInputById = useCallback((regionId: string) => {
     const st = useStudioStore.getState();
+    if (st.rightSidebarCollapsed) {
+      st.toggleRightSidebar();
+    }
     st.selectRegion(regionId, "canvas");
     st.setRightTab("translations");
     requestAnimationFrame(() => {
-      const safeId =
-        typeof CSS !== "undefined" && typeof CSS.escape === "function"
-          ? CSS.escape(regionId)
-          : regionId.replace(/"/g, '\\"');
-      const cardEl = document.querySelector(`[data-region-id="${safeId}"]`) as HTMLElement | null;
-      cardEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-      const inputEl = document.querySelector(
-        `[data-burmese-input="${safeId}"]`
-      ) as HTMLTextAreaElement | null;
-      if (inputEl) {
-        inputEl.focus({ preventScroll: true });
-        const len = inputEl.value.length;
-        inputEl.setSelectionRange(len, len);
-      }
+      requestAnimationFrame(() => {
+        const safeId =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(regionId)
+            : regionId.replace(/"/g, '\\"');
+        const prefersReduced =
+          typeof window !== "undefined" &&
+          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        const cardEl = document.querySelector(`[data-region-id="${safeId}"]`) as HTMLElement | null;
+        cardEl?.scrollIntoView({
+          behavior: prefersReduced ? "auto" : "smooth",
+          block: "center",
+        });
+        const inputEl = document.querySelector(
+          `[data-burmese-input="${safeId}"]`
+        ) as HTMLTextAreaElement | null;
+        if (inputEl) {
+          inputEl.focus({ preventScroll: true });
+          const len = inputEl.value.length;
+          inputEl.setSelectionRange(len, len);
+        }
+      });
     });
   }, []);
 
@@ -645,27 +706,39 @@ export const InteractiveCanvas: React.FC = () => {
       const st = useStudioStore.getState();
       if (st.settingsOpen || st.exportOpen || !st.selectedRegionId) return false;
       const regionId = st.selectedRegionId;
+      if (st.rightSidebarCollapsed) {
+        st.toggleRightSidebar();
+      }
       st.setRightTab("translations");
       requestAnimationFrame(() => {
-        const safeId =
-          typeof CSS !== "undefined" && typeof CSS.escape === "function"
-            ? CSS.escape(regionId)
-            : regionId.replace(/"/g, '\\"');
-        const cardEl = document.querySelector(`[data-region-id="${safeId}"]`) as HTMLElement | null;
-        cardEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-        const inputEl = document.querySelector(
-          `[data-burmese-input="${safeId}"]`
-        ) as HTMLTextAreaElement | null;
-        if (inputEl) {
-          inputEl.focus({ preventScroll: true });
-          const len = inputEl.value.length;
-          inputEl.setSelectionRange(len, len);
-        }
+        requestAnimationFrame(() => {
+          const safeId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(regionId)
+              : regionId.replace(/"/g, '\\"');
+          const prefersReduced =
+            typeof window !== "undefined" &&
+            window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+          const cardEl = document.querySelector(`[data-region-id="${safeId}"]`) as HTMLElement | null;
+          cardEl?.scrollIntoView({
+            behavior: prefersReduced ? "auto" : "smooth",
+            block: "center",
+          });
+          const inputEl = document.querySelector(
+            `[data-burmese-input="${safeId}"]`
+          ) as HTMLTextAreaElement | null;
+          if (inputEl) {
+            inputEl.focus({ preventScroll: true });
+            const len = inputEl.value.length;
+            inputEl.setSelectionRange(len, len);
+          }
+        });
       });
       return true;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const st = useStudioStore.getState();
       if (st.settingsOpen || st.exportOpen || st.shortcutsOpen) return;
 
@@ -710,6 +783,11 @@ export const InteractiveCanvas: React.FC = () => {
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
       const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      const isInteractiveControl = Boolean(
+        targetEl?.closest(
+          'button, a, [role="button"], [role="switch"], [role="tab"], [role="slider"]'
+        )
+      );
 
       // Escape: exit input/textarea, OR deselect active bubble & return to Select tool
       if (e.key === "Escape") {
@@ -756,14 +834,13 @@ export const InteractiveCanvas: React.FC = () => {
 
       if (isTyping) return;
 
-      // Enter focuses the selected bubble's Burmese textarea (unless a button/link has focus)
+      // Enter focuses the selected bubble's Burmese textarea (unless an interactive control has focus)
       if (
         e.key === "Enter" &&
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
-        tag !== "BUTTON" &&
-        tag !== "A" &&
+        !isInteractiveControl &&
         st.selectedRegionId
       ) {
         e.preventDefault();
@@ -811,6 +888,7 @@ export const InteractiveCanvas: React.FC = () => {
       } else if (e.key === "Alt") {
         setAltDown(true);
       } else if (e.code === "Space") {
+        if (isInteractiveControl) return;
         e.preventDefault();
         setSpaceDown(true);
       } else if ((e.code === "KeyB" || e.key === "b" || e.key === "B") && !e.ctrlKey && !e.metaKey) {
@@ -836,11 +914,13 @@ export const InteractiveCanvas: React.FC = () => {
         e.preventDefault();
         setBrushDiameter((d) => Math.min(240, Math.round(d * 1.25) === d ? d + 2 : Math.round(d * 1.25)));
       } else if (e.key === "Delete" || e.key === "Backspace") {
+        if (isInteractiveControl) return;
         if (st.selectedRegionId && st.activePageId && st.canvasTool === "select") {
           e.preventDefault();
           void st.deleteRegionWithRestore(st.activePageId, st.selectedRegionId);
         }
       } else if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+        if (isInteractiveControl) return;
         const pg = st.project?.pages.find((p) => p.id === st.activePageId);
         const reg = pg?.regions.find((r) => r.id === st.selectedRegionId && !r.deleted);
         if (!pg || !reg) {
@@ -1036,7 +1116,7 @@ export const InteractiveCanvas: React.FC = () => {
     const cleanImg = cleanImgRef.current || origImg;
     const primaryImg = cleanImg || origImg;
     if (!primaryImg) {
-      ctx.fillStyle = "#18181b";
+      ctx.fillStyle = theme === "light" ? "#e4e4e7" : "#18181b";
       ctx.fillRect(0, 0, bufferW, bufferH);
       return;
     }
@@ -1066,7 +1146,7 @@ export const InteractiveCanvas: React.FC = () => {
       ctx.drawImage(cleanImg || primaryImg, 0, 0, bufferW, bufferH);
       ctx.restore();
     }
-  }, [page?.id, bufferW, bufferH, compareMode, splitRatio, peekOriginal, imgVersion]);
+  }, [page?.id, bufferW, bufferH, compareMode, splitRatio, peekOriginal, imgVersion, theme]);
 
   // LAYER 2 (Lightweight Burmese Text Overlay Canvas): Coalesced via rAF, never touches base image!
   useEffect(() => {
@@ -1273,25 +1353,18 @@ export const InteractiveCanvas: React.FC = () => {
     selectRegion(null);
   };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (canvasTool === "clean_brush" && cleanupShape === "brush" && !spaceDown && containerRef.current) {
-      const rect = containerRef.current.getBoundingClientRect();
-      setBrushCursor({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-    } else if (brushCursor) {
-      setBrushCursor(null);
-    }
-
+  const applyDragMove = (clientX: number, clientY: number) => {
     if (!drag || !page) return;
     if (drag.kind === "pan") {
       scheduleViewportUpdate(undefined, {
-        x: drag.origPanX + (e.clientX - drag.startX),
-        y: drag.origPanY + (e.clientY - drag.startY),
+        x: drag.origPanX + (clientX - drag.startX),
+        y: drag.origPanY + (clientY - drag.startY),
       });
       return;
     }
     if (drag.kind === "move") {
-      const dx = (e.clientX - drag.startX) / zoomRef.current;
-      const dy = (e.clientY - drag.startY) / zoomRef.current;
+      const dx = (clientX - drag.startX) / zoomRef.current;
+      const dy = (clientY - drag.startY) / zoomRef.current;
       pendingBoxDragRef.current = {
         pageId: page.id,
         regionId: drag.regionId,
@@ -1313,8 +1386,8 @@ export const InteractiveCanvas: React.FC = () => {
       return;
     }
     if (drag.kind === "resize") {
-      const dx = (e.clientX - drag.startX) / zoomRef.current;
-      const dy = (e.clientY - drag.startY) / zoomRef.current;
+      const dx = (clientX - drag.startX) / zoomRef.current;
+      const dy = (clientY - drag.startY) / zoomRef.current;
       const b = { ...drag.origBox };
       const minSize = 28;
       if (drag.handle.includes("e")) {
@@ -1347,7 +1420,7 @@ export const InteractiveCanvas: React.FC = () => {
       return;
     }
     if (drag.kind === "draw" || drag.kind === "clean_rect") {
-      const pt = clientToImageCoords(e.clientX, e.clientY);
+      const pt = clientToImageCoords(clientX, clientY);
       const x = Math.max(0, Math.min(drag.startImgX, pt.x));
       const y = Math.max(0, Math.min(drag.startImgY, pt.y));
       const w = Math.min(page.width - x, Math.abs(pt.x - drag.startImgX));
@@ -1356,13 +1429,37 @@ export const InteractiveCanvas: React.FC = () => {
       return;
     }
     if (drag.kind === "brush") {
-      const pt = clientToImageCoords(e.clientX, e.clientY);
+      const pt = clientToImageCoords(clientX, clientY);
       const last = drag.points[drag.points.length - 1];
       const minDist = Math.max(2, brushDiameter * 0.14);
       if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minDist) {
         setDrag({ ...drag, points: [...drag.points, { x: pt.x, y: pt.y }] });
       }
     }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    if (canvasTool === "clean_brush" && cleanupShape === "brush" && !spaceDown && containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      setBrushCursor({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+    } else if (brushCursor) {
+      setBrushCursor(null);
+    }
+    if (!drag) return;
+    applyDragMove(e.clientX, e.clientY);
+  };
+
+  const cancelActiveDrag = () => {
+    if (!drag) return;
+    if (boxDragRafRef.current) {
+      cancelAnimationFrame(boxDragRafRef.current);
+      boxDragRafRef.current = 0;
+    }
+    pendingBoxDragRef.current = null;
+    if (page && (drag.kind === "move" || drag.kind === "resize")) {
+      updateRegion(page.id, drag.regionId, { box: drag.origBox }, false);
+    }
+    setDrag(null);
   };
 
   const commitManualCleanup = async (
@@ -1458,6 +1555,44 @@ export const InteractiveCanvas: React.FC = () => {
     setDrag(null);
   };
 
+  // Track active drags/strokes on window so brushing or resizing near sidebars never aborts mid-motion.
+  // Pressing Escape cleanly cancels the in-progress stroke/drag without committing.
+  const dragHandlersRef = useRef({
+    move: applyDragMove,
+    up: handleMouseUp,
+    cancel: cancelActiveDrag,
+  });
+  dragHandlersRef.current = {
+    move: applyDragMove,
+    up: handleMouseUp,
+    cancel: cancelActiveDrag,
+  };
+  const isDragging = drag !== null;
+  useEffect(() => {
+    if (!isDragging) return;
+    const onWinMove = (ev: MouseEvent) => {
+      dragHandlersRef.current.move(ev.clientX, ev.clientY);
+    };
+    const onWinUp = () => {
+      dragHandlersRef.current.up();
+    };
+    const onWinKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dragHandlersRef.current.cancel();
+      }
+    };
+    window.addEventListener("mousemove", onWinMove);
+    window.addEventListener("mouseup", onWinUp);
+    window.addEventListener("keydown", onWinKey, true);
+    return () => {
+      window.removeEventListener("mousemove", onWinMove);
+      window.removeEventListener("mouseup", onWinUp);
+      window.removeEventListener("keydown", onWinKey, true);
+    };
+  }, [isDragging]);
+
   const handleCleanSelected = async () => {
     const state = useStudioStore.getState();
     const proj = state.project;
@@ -1551,6 +1686,21 @@ export const InteractiveCanvas: React.FC = () => {
         <div className="flex items-center gap-1 flex-wrap">
           <button
             type="button"
+            aria-pressed={!leftSidebarCollapsed}
+            onClick={toggleLeftSidebar}
+            title={leftSidebarCollapsed ? "Show Pages sidebar" : "Hide Pages sidebar"}
+            aria-label={leftSidebarCollapsed ? "Show Pages sidebar" : "Hide Pages sidebar"}
+            className={`p-1.5 rounded-md cursor-pointer transition-colors shrink-0 ${
+              leftSidebarCollapsed
+                ? "bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] border border-[var(--color-brand)]/40"
+                : "studio-muted hover:text-[var(--color-foreground)] hover:bg-[var(--color-secondary)]"
+            }`}
+          >
+            <SidebarSimple size={14} aria-hidden="true" />
+          </button>
+          <div className="h-4 w-px bg-[var(--color-border)] mx-0.5 shrink-0" />
+          <button
+            type="button"
             aria-pressed={canvasTool === "select"}
             onClick={() => setCanvasTool("select")}
             title="Select & move text boxes (V)"
@@ -1584,7 +1734,7 @@ export const InteractiveCanvas: React.FC = () => {
             title="Manual Cleanup Tool: brush or drag rectangle to cover any uncleaned English text or restore original art (B)"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md cursor-pointer transition-colors whitespace-nowrap ${
               canvasTool === "clean_brush"
-                ? "bg-sky-500/15 text-sky-400 border border-sky-500/45 font-semibold"
+                ? "bg-[var(--color-info-bg)] text-[var(--color-info-text)] border border-[var(--color-info-border)] font-semibold"
                 : "studio-muted hover:text-[var(--color-foreground)]"
             }`}
           >
@@ -1794,6 +1944,39 @@ export const InteractiveCanvas: React.FC = () => {
             >
               <ArrowsOutSimple size={14} aria-hidden="true" />
             </button>
+            <div className="h-4 w-px bg-[var(--color-border)] mx-0.5 shrink-0" />
+            <button
+              type="button"
+              aria-pressed={leftSidebarCollapsed && rightSidebarCollapsed}
+              onClick={toggleZenCanvas}
+              title="Toggle Zen Canvas — hide/show both sidebars (Ctrl+\)"
+              aria-label="Toggle Zen Canvas"
+              className={`p-1 rounded cursor-pointer transition-colors ${
+                leftSidebarCollapsed && rightSidebarCollapsed
+                  ? "bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] border border-[var(--color-brand)]/40"
+                  : "hover:bg-[var(--color-secondary)] studio-muted hover:text-[var(--color-foreground)]"
+              }`}
+            >
+              {leftSidebarCollapsed && rightSidebarCollapsed ? (
+                <CornersIn size={14} aria-hidden="true" />
+              ) : (
+                <CornersOut size={14} aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              aria-pressed={!rightSidebarCollapsed}
+              onClick={toggleRightSidebar}
+              title={rightSidebarCollapsed ? "Show Inspector sidebar" : "Hide Inspector sidebar"}
+              aria-label={rightSidebarCollapsed ? "Show Inspector sidebar" : "Hide Inspector sidebar"}
+              className={`p-1 rounded cursor-pointer transition-colors ${
+                rightSidebarCollapsed
+                  ? "bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] border border-[var(--color-brand)]/40"
+                  : "hover:bg-[var(--color-secondary)] studio-muted hover:text-[var(--color-foreground)]"
+              }`}
+            >
+              <SidebarSimple size={14} className="scale-x-[-1]" aria-hidden="true" />
+            </button>
           </div>
         </div>
       </div>
@@ -1819,11 +2002,15 @@ export const InteractiveCanvas: React.FC = () => {
                     }
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border cursor-pointer disabled:opacity-50 transition-colors text-[11px] whitespace-nowrap ${
                       boxMovedFromCleaned
-                        ? "border-sky-500/60 bg-sky-500/15 text-sky-400 font-semibold"
+                        ? "border-[var(--color-info-border)] bg-[var(--color-info-bg)] text-[var(--color-info-text)] font-semibold"
                         : "studio-surface hover:border-[var(--color-border-strong)]"
                     }`}
                   >
-                    <Broom size={12} className="text-sky-400 shrink-0" aria-hidden="true" />
+                    <Broom
+                      size={12}
+                      className="text-[var(--color-info-text)] shrink-0"
+                      aria-hidden="true"
+                    />
                     <span>
                       {cleaningBox
                         ? "Cleaning..."
@@ -1837,7 +2024,7 @@ export const InteractiveCanvas: React.FC = () => {
                     disabled={cleaningBox || !page.cleanedFile}
                     onClick={() => void handleRestoreSelectedArt()}
                     title="Restore original artwork/face under this box WITHOUT deleting the bubble or its Burmese text"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border studio-surface hover:border-emerald-500/50 hover:text-emerald-400 cursor-pointer disabled:opacity-40 transition-colors text-[11px] whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border studio-surface hover:border-[var(--color-success-border)] hover:text-[var(--color-success-text)] cursor-pointer disabled:opacity-40 transition-colors text-[11px] whitespace-nowrap"
                   >
                     <ArrowCounterClockwise size={12} className="shrink-0" aria-hidden="true" />
                     <span>Restore Art</span>
@@ -1870,7 +2057,7 @@ export const InteractiveCanvas: React.FC = () => {
                     type="button"
                     onClick={() => void deleteRegionWithRestore(page.id, selectedRegion.id)}
                     title="Delete text box and restore original artwork (Del)"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border studio-surface hover:border-red-500/50 hover:text-red-500 cursor-pointer transition-colors text-[11px] whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border studio-surface hover:border-[var(--color-danger-border)] hover:text-[var(--color-danger-text)] cursor-pointer transition-colors text-[11px] whitespace-nowrap"
                   >
                     <Trash size={12} aria-hidden="true" />
                     <span>Delete</span>
@@ -1887,7 +2074,7 @@ export const InteractiveCanvas: React.FC = () => {
                   disabled={cleanUndoDepth === 0 || applyingCleanup}
                   onClick={() => void handleUndoCleanup()}
                   aria-label="Undo last cleanup change"
-                  title="Undo last cleanup change"
+                  title="Undo last cleanup stroke (use Clean Up tool [B] for Ctrl+Z)"
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded border studio-surface hover:border-[var(--color-border-strong)] disabled:opacity-35 cursor-pointer transition-colors text-[11px]"
                 >
                   <ArrowCounterClockwise size={12} aria-hidden="true" />
@@ -1974,8 +2161,8 @@ export const InteractiveCanvas: React.FC = () => {
                     className={`px-2 py-0.5 rounded text-[11px] cursor-pointer transition-colors whitespace-nowrap ${
                       isActive
                         ? m === "restore"
-                          ? "bg-emerald-500/20 text-emerald-400 font-semibold"
-                          : "bg-sky-500/20 text-sky-400 font-semibold"
+                          ? "bg-[var(--color-success-bg)] text-[var(--color-success-text)] font-semibold"
+                          : "bg-[var(--color-info-bg)] text-[var(--color-info-text)] font-semibold"
                         : "studio-muted hover:text-[var(--color-foreground)]"
                     }`}
                   >
@@ -2024,20 +2211,41 @@ export const InteractiveCanvas: React.FC = () => {
                 <ArrowClockwise size={12} aria-hidden="true" />
                 <span>Redo{cleanRedoDepth > 0 ? ` (${cleanRedoDepth})` : ""}</span>
               </button>
+              {cleanUndoDepth > 0 && (
+                <span
+                  title="While Clean Up tool is active, Ctrl+Z / Ctrl+Y undo & redo brush strokes instead of text/box edits"
+                  className="px-1.5 py-0.5 rounded border border-[var(--color-info-border)] bg-[var(--color-info-bg)] text-[var(--color-info-text)] text-[10px] font-mono whitespace-nowrap"
+                >
+                  Ctrl+Z: Brush
+                </span>
+              )}
             </div>
           </div>
 
-          <span className="text-[11px] studio-muted hidden xl:inline whitespace-nowrap">
-            {applyingCleanup
-              ? "Applying cleanup..."
-              : "Click/drag to clean • Alt: Restore • Ctrl+Z/Y: Undo/Redo • [ / ] Size"}
-          </span>
+          {applyingCleanup ? (
+            <span
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-[var(--color-info-border)] bg-[var(--color-info-bg)] text-[var(--color-info-text)] text-[11px] font-medium whitespace-nowrap"
+            >
+              <SpinnerGap size={12} className="animate-spin" aria-hidden="true" />
+              <span>Applying cleanup...</span>
+            </span>
+          ) : (
+            <span className="text-[11px] studio-muted hidden xl:inline whitespace-nowrap">
+              Click/drag to clean • Alt: Restore • Ctrl+Z/Y: Undo/Redo • [ / ] Size • Esc: Cancel
+            </span>
+          )}
         </div>
       )}
 
       {/* Live Job Progress Banner */}
       {jobActive && (
-        <div className="shrink-0 bg-[var(--color-brand-soft)] border-b border-[var(--color-brand)]/35 px-4 py-1.5 flex items-center justify-between text-xs">
+        <div
+          role="status"
+          aria-live="polite"
+          className="shrink-0 bg-[var(--color-brand-soft)] border-b border-[var(--color-brand)]/35 px-4 py-1.5 flex items-center justify-between text-xs"
+        >
           <span className="text-[var(--color-brand-text)] font-medium truncate">
             {jobMessage || "Processing manga page..."}
           </span>
@@ -2052,13 +2260,13 @@ export const InteractiveCanvas: React.FC = () => {
         ref={containerRef}
         onMouseDown={handleStageMouseDown}
         onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
         onMouseLeave={() => {
           setBrushCursor(null);
-          handleMouseUp();
         }}
         className={`flex-1 studio-canvas-bg overflow-hidden relative flex items-center justify-center touch-none ${
-          spaceDown
+          applyingCleanup
+            ? "cursor-wait"
+            : spaceDown
             ? "cursor-grab"
             : canvasTool === "clean_brush" && cleanupShape === "brush"
             ? "cursor-none"
@@ -2110,6 +2318,8 @@ export const InteractiveCanvas: React.FC = () => {
               {visibleRegions.map((reg, idx) => {
                 const isSelected = reg.id === selectedRegionId;
                 const isPulsing = reg.id === focusPulseId;
+                const hasQaError = errorRegionIds.has(reg.id);
+                const flipBadgeInside = reg.box.y * zoom < 22;
                 return (
                   <div
                     key={reg.id}
@@ -2143,45 +2353,70 @@ export const InteractiveCanvas: React.FC = () => {
                         ? isPulsing
                           ? "ring-4 ring-amber-400 bg-amber-400/20 cursor-move z-20 transition-all duration-300"
                           : "ring-2 ring-amber-400 bg-amber-400/5 cursor-move z-20"
+                        : hasQaError
+                        ? "ring-2 ring-red-500/80 hover:ring-red-400 cursor-pointer z-10"
                         : "ring-1 ring-sky-400/50 hover:ring-amber-300/85 cursor-pointer z-10"
                     }`}
                   >
                     <span
-                      className={`absolute -top-5 left-0 px-1.5 py-0.2 rounded text-[10px] font-mono font-bold leading-4 ${
+                      className={`absolute inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
+                        flipBadgeInside ? "top-0.5 left-0.5" : "-top-5 left-0"
+                      } ${
                         isSelected
                           ? "bg-amber-400 text-zinc-950"
+                          : hasQaError
+                          ? "bg-red-950/95 text-red-100 border border-red-500/70"
                           : "bg-zinc-900/90 text-zinc-100 border border-zinc-700"
                       }`}
                     >
-                      #{idx + 1}
+                      {hasQaError && (
+                        <span
+                          className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>#{idx + 1}</span>
                     </span>
 
                     {isSelected &&
-                      (["nw", "ne", "sw", "se"] as const).map((handle) => (
-                        <div
-                          key={handle}
-                          onMouseDown={(e) => {
-                            e.stopPropagation();
-                            setDrag({
-                              kind: "resize",
-                              regionId: reg.id,
-                              handle,
-                              startX: e.clientX,
-                              startY: e.clientY,
-                              origBox: { ...reg.box },
-                            });
-                          }}
-                          className={`absolute w-2.5 h-2.5 rounded-full bg-amber-400 border border-zinc-950 ${
-                            handle === "nw"
-                              ? "-top-1.5 -left-1.5 cursor-nwse-resize"
-                              : handle === "ne"
-                              ? "-top-1.5 -right-1.5 cursor-nesw-resize"
-                              : handle === "sw"
-                              ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
-                              : "-bottom-1.5 -right-1.5 cursor-nwse-resize"
-                          }`}
-                        />
-                      ))}
+                      (["nw", "ne", "sw", "se", "n", "s", "e", "w"] as const).map((handle) => {
+                        const isEdge = handle.length === 1;
+                        const posClass =
+                          handle === "nw"
+                            ? "-top-1.5 -left-1.5 cursor-nwse-resize"
+                            : handle === "ne"
+                            ? "-top-1.5 -right-1.5 cursor-nesw-resize"
+                            : handle === "sw"
+                            ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
+                            : handle === "se"
+                            ? "-bottom-1.5 -right-1.5 cursor-nwse-resize"
+                            : handle === "n"
+                            ? "-top-1 left-1/2 -translate-x-1/2 w-5 h-1.5 cursor-ns-resize"
+                            : handle === "s"
+                            ? "-bottom-1 left-1/2 -translate-x-1/2 w-5 h-1.5 cursor-ns-resize"
+                            : handle === "w"
+                            ? "top-1/2 -translate-y-1/2 -left-1 w-1.5 h-5 cursor-ew-resize"
+                            : "top-1/2 -translate-y-1/2 -right-1 w-1.5 h-5 cursor-ew-resize";
+                        return (
+                          <div
+                            key={handle}
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              setDrag({
+                                kind: "resize",
+                                regionId: reg.id,
+                                handle,
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                origBox: { ...reg.box },
+                              });
+                            }}
+                            className={`absolute rounded-full bg-amber-400 border border-zinc-950 after:content-[''] after:absolute after:-inset-1.5 ${
+                              isEdge ? "" : "w-2.5 h-2.5"
+                            } ${posClass}`}
+                          />
+                        );
+                      })}
                   </div>
                 );
               })}
@@ -2292,9 +2527,11 @@ export const InteractiveCanvas: React.FC = () => {
               onKeyDown={(e) => {
                 if (e.key === "ArrowLeft") {
                   e.preventDefault();
+                  e.stopPropagation();
                   setSplitRatio(splitRatio - 0.04);
                 } else if (e.key === "ArrowRight") {
                   e.preventDefault();
+                  e.stopPropagation();
                   setSplitRatio(splitRatio + 0.04);
                 }
               }}
@@ -2314,16 +2551,28 @@ export const InteractiveCanvas: React.FC = () => {
                 window.addEventListener("mousemove", onMove);
                 window.addEventListener("mouseup", onUp);
               }}
-              className="absolute top-0 bottom-0 w-0.5 bg-amber-400 cursor-ew-resize z-30"
+              className="absolute top-0 bottom-0 w-5 -ml-2.5 cursor-ew-resize z-30"
             >
-              <div className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-6 h-10 rounded-full bg-amber-400 text-zinc-950 flex items-center justify-center shadow-lg">
+              <div className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-0.5 bg-amber-400 pointer-events-none" />
+              <div
+                style={{
+                  top: Math.max(
+                    32,
+                    Math.min(
+                      page.height * zoom - 32,
+                      (page.height * zoom) / 2 - pan.y
+                    )
+                  ),
+                }}
+                className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-6 h-10 rounded-full bg-amber-400 text-zinc-950 flex items-center justify-center shadow-lg pointer-events-none"
+              >
                 <SplitHorizontal size={14} weight="bold" aria-hidden="true" />
               </div>
             </div>
           )}
         </div>
 
-        {/* Live Scaled Circular Brush Cursor Ring */}
+        {/* Live Scaled Circular Brush Cursor Ring (dual-ring + center dot for contrast on white & dark) */}
         {canvasTool === "clean_brush" && cleanupShape === "brush" && !spaceDown && brushCursor && (
           <div
             style={{
@@ -2333,14 +2582,16 @@ export const InteractiveCanvas: React.FC = () => {
               height: Math.max(8, brushDiameter * zoom),
               transform: "translate(-50%, -50%)",
             }}
-            className={`absolute rounded-full pointer-events-none z-40 border-[1.5px] shadow-[0_0_0_1px_rgba(0,0,0,0.65)] ${
+            className={`absolute rounded-full pointer-events-none z-40 flex items-center justify-center ${
               altDown || cleanupMode === "restore"
-                ? "border-emerald-400 bg-emerald-400/10"
+                ? "border-2 border-emerald-500 shadow-[0_0_0_1.5px_rgba(9,9,11,0.9)] bg-emerald-400/10"
                 : cleanupMode === "white"
-                ? "border-white bg-white/15"
-                : "border-sky-400 bg-sky-400/15"
+                ? "border-2 border-zinc-950 shadow-[0_0_0_1.5px_rgba(255,255,255,0.95),inset_0_0_0_1.5px_rgba(255,255,255,0.9)] bg-white/10"
+                : "border-2 border-sky-400 shadow-[0_0_0_1.5px_rgba(9,9,11,0.9)] bg-sky-400/10"
             }`}
-          />
+          >
+            <span className="w-[3px] h-[3px] rounded-full bg-zinc-950 ring-1 ring-white" />
+          </div>
         )}
 
         {selectedRegion && canvasTool !== "clean_brush" && (

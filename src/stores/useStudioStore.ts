@@ -38,7 +38,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
 const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.2.0";
+export const APP_VERSION = "0.2.1";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -71,6 +71,52 @@ function persistBatchPrefs(prefs: SavedBatchPrefs) {
     // ignore storage errors
   }
 }
+
+const LAYOUT_STORAGE_KEY = "mangaburma_layout_v1";
+
+interface SavedLayoutPrefs {
+  leftSidebarCollapsed: boolean;
+  rightSidebarCollapsed: boolean;
+  rightSidebarWidth: number;
+}
+
+const DEFAULT_LAYOUT_PREFS: SavedLayoutPrefs = {
+  leftSidebarCollapsed: false,
+  rightSidebarCollapsed: false,
+  rightSidebarWidth: 348,
+};
+
+function clampInspectorWidth(w: number): number {
+  return Math.max(280, Math.min(520, Math.round(w)));
+}
+
+function loadLayoutPrefs(): SavedLayoutPrefs {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return DEFAULT_LAYOUT_PREFS;
+    const parsed = JSON.parse(raw) as Partial<SavedLayoutPrefs>;
+    return {
+      leftSidebarCollapsed: Boolean(parsed.leftSidebarCollapsed),
+      rightSidebarCollapsed: Boolean(parsed.rightSidebarCollapsed),
+      rightSidebarWidth:
+        typeof parsed.rightSidebarWidth === "number" && Number.isFinite(parsed.rightSidebarWidth)
+          ? clampInspectorWidth(parsed.rightSidebarWidth)
+          : DEFAULT_LAYOUT_PREFS.rightSidebarWidth,
+    };
+  } catch {
+    return DEFAULT_LAYOUT_PREFS;
+  }
+}
+
+function persistLayoutPrefs(prefs: SavedLayoutPrefs) {
+  try {
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const initialLayout = loadLayoutPrefs();
 
 const INITIAL_UPDATE_PROGRESS: AppUpdateProgress = {
   phase: "idle",
@@ -212,6 +258,13 @@ function trackSaveProject(proj: ProjectData): Promise<ProjectData | null> {
   return p;
 }
 
+export interface StudioToast {
+  id: string;
+  type: "info" | "success" | "error";
+  text: string;
+  durationMs: number;
+}
+
 interface JobProgressState {
   active: boolean;
   jobId: string | null;
@@ -253,14 +306,17 @@ interface StudioState {
   splitRatio: number;
   canvasTool: CanvasTool;
   rightTab: "translations" | "style" | "glossary";
+  leftSidebarCollapsed: boolean;
+  rightSidebarCollapsed: boolean;
+  rightSidebarWidth: number;
   settingsOpen: boolean;
-  settingsTab: "providers" | "models" | "general";
+  settingsTab: "providers" | "pipeline" | "models" | "general";
   exportOpen: boolean;
   shortcutsOpen: boolean;
   updateInfo: { version: string; url: string; notes?: string; nativeReady: boolean } | null;
   updateProgress: AppUpdateProgress;
   batchQueue: BatchQueueState;
-  toast: { type: "info" | "success" | "error"; text: string } | null;
+  toasts: StudioToast[];
 
   // Translator preferences
   prefs: SavedProviderPrefs;
@@ -287,7 +343,11 @@ interface StudioState {
   setSplitRatio: (ratio: number) => void;
   setCanvasTool: (tool: CanvasTool) => void;
   setRightTab: (tab: "translations" | "style" | "glossary") => void;
-  setSettingsOpen: (open: boolean, tab?: "providers" | "models" | "general") => void;
+  toggleLeftSidebar: () => void;
+  toggleRightSidebar: () => void;
+  toggleZenCanvas: () => void;
+  setRightSidebarWidth: (width: number) => void;
+  setSettingsOpen: (open: boolean, tab?: "providers" | "pipeline" | "models" | "general") => void;
   setExportOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   checkForUpdates: () => Promise<"available" | "up_to_date" | "error">;
@@ -296,12 +356,15 @@ interface StudioState {
   removeFromBatchQueue: (projectId: string) => void;
   clearCompletedBatchQueue: () => void;
   clearBatchQueue: () => void;
+  moveBatchQueueItem: (projectId: string, delta: -1 | 1) => void;
+  retryFailedBatchQueue: () => Promise<void>;
   setBatchQueueOptions: (
     patch: Partial<Pick<BatchQueueState, "skipFirstPages" | "autoExport" | "exportFormat">>
   ) => void;
   startBatchQueue: () => Promise<void>;
   cancelBatchQueue: () => Promise<void>;
   showToast: (text: string, type?: "info" | "success" | "error") => void;
+  dismissToast: (id: string) => void;
 
   // Project mutations (with undo + debounced autosave)
   flushPendingSave: () => Promise<void>;
@@ -391,6 +454,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   splitRatio: 0.5,
   canvasTool: "select",
   rightTab: "translations",
+  leftSidebarCollapsed: initialLayout.leftSidebarCollapsed,
+  rightSidebarCollapsed: initialLayout.rightSidebarCollapsed,
+  rightSidebarWidth: initialLayout.rightSidebarWidth,
   settingsOpen: false,
   settingsTab: "providers",
   exportOpen: false,
@@ -404,7 +470,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     activeJobId: null,
     ...loadBatchPrefs(),
   },
-  toast: null,
+  toasts: [],
 
   prefs: loadPrefs(),
 
@@ -573,6 +639,49 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setSplitRatio: (splitRatio) => set({ splitRatio: Math.max(0.05, Math.min(0.95, splitRatio)) }),
   setCanvasTool: (canvasTool) => set({ canvasTool }),
   setRightTab: (rightTab) => set({ rightTab }),
+  toggleLeftSidebar: () =>
+    set((s) => {
+      const next = !s.leftSidebarCollapsed;
+      persistLayoutPrefs({
+        leftSidebarCollapsed: next,
+        rightSidebarCollapsed: s.rightSidebarCollapsed,
+        rightSidebarWidth: s.rightSidebarWidth,
+      });
+      return { leftSidebarCollapsed: next };
+    }),
+  toggleRightSidebar: () =>
+    set((s) => {
+      const next = !s.rightSidebarCollapsed;
+      persistLayoutPrefs({
+        leftSidebarCollapsed: s.leftSidebarCollapsed,
+        rightSidebarCollapsed: next,
+        rightSidebarWidth: s.rightSidebarWidth,
+      });
+      return { rightSidebarCollapsed: next };
+    }),
+  toggleZenCanvas: () =>
+    set((s) => {
+      const shouldCollapse = !(s.leftSidebarCollapsed && s.rightSidebarCollapsed);
+      persistLayoutPrefs({
+        leftSidebarCollapsed: shouldCollapse,
+        rightSidebarCollapsed: shouldCollapse,
+        rightSidebarWidth: s.rightSidebarWidth,
+      });
+      return {
+        leftSidebarCollapsed: shouldCollapse,
+        rightSidebarCollapsed: shouldCollapse,
+      };
+    }),
+  setRightSidebarWidth: (width) =>
+    set((s) => {
+      const clamped = clampInspectorWidth(width);
+      persistLayoutPrefs({
+        leftSidebarCollapsed: s.leftSidebarCollapsed,
+        rightSidebarCollapsed: s.rightSidebarCollapsed,
+        rightSidebarWidth: clamped,
+      });
+      return { rightSidebarWidth: clamped };
+    }),
   setSettingsOpen: (settingsOpen, tab) =>
     set((s) => ({ settingsOpen, settingsTab: tab || s.settingsTab })),
   setExportOpen: (exportOpen) => set({ exportOpen }),
@@ -780,6 +889,48 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         items: [],
       },
     }));
+  },
+
+  moveBatchQueueItem: (projectId, delta) => {
+    set((s) => {
+      const items = s.batchQueue.items.slice();
+      const idx = items.findIndex((it) => it.projectId === projectId);
+      const targetIdx = idx + delta;
+      if (idx === -1 || targetIdx < 0 || targetIdx >= items.length) return s;
+      const cur = items[idx];
+      const other = items[targetIdx];
+      const isBusy = (st: string) => st === "translating" || st === "exporting";
+      if (isBusy(cur.status) || isBusy(other.status)) return s;
+      items[idx] = other;
+      items[targetIdx] = cur;
+      return {
+        batchQueue: {
+          ...s.batchQueue,
+          items,
+        },
+      };
+    });
+  },
+
+  retryFailedBatchQueue: async () => {
+    if (get().batchQueue.running) return;
+    set((s) => ({
+      batchQueue: {
+        ...s.batchQueue,
+        items: s.batchQueue.items.map((it) =>
+          it.status === "error" || it.status === "cancelled"
+            ? {
+                ...it,
+                status: "queued" as const,
+                error: null,
+                completedPages: 0,
+                stageMessage: "Queued for retry...",
+              }
+            : it
+        ),
+      },
+    }));
+    await get().startBatchQueue();
   },
 
   setBatchQueueOptions: (patch) => {
@@ -1089,12 +1240,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   showToast: (text, type = "info") => {
-    set({ toast: { text, type } });
-    setTimeout(() => {
-      if (get().toast?.text === text) {
-        set({ toast: null });
-      }
-    }, 3600);
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const durationMs = type === "error" ? 6000 : 3800;
+    set((s) => {
+      const filtered = s.toasts.filter((t) => !(t.text === text && t.type === type));
+      return { toasts: [...filtered, { id, type, text, durationMs }].slice(-3) };
+    });
+  },
+
+  dismissToast: (id) => {
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 
   flushPendingSave: async () => {

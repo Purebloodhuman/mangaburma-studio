@@ -83,7 +83,20 @@ impl SidecarManager {
         let token = generate_session_token();
         let port_str = port.to_string();
 
-        let mut cmd = if let Some(bundled_bin) = resolve_bundled_sidecar() {
+        // In dev/debug builds, always prefer live ml-engine/main.py with uvicorn --reload
+        // so Python edits take effect immediately instead of being shadowed by a stale
+        // PyInstaller binary in resources/ml-engine-bin/.
+        let use_bundled = if cfg!(debug_assertions) {
+            if resolve_ml_engine_dir().is_ok() {
+                None
+            } else {
+                resolve_bundled_sidecar()
+            }
+        } else {
+            resolve_bundled_sidecar()
+        };
+
+        let mut cmd = if let Some(bundled_bin) = use_bundled {
             let mut c = Command::new(&bundled_bin);
             if let Some(parent) = bundled_bin.parent() {
                 c.current_dir(parent);

@@ -249,7 +249,7 @@ export const DEFAULT_TEXT_STYLE: TextStyle = {
   fontFamily: "Noto Sans Myanmar",
   fontSize: 18,
   autoFit: true,
-  lineHeight: 1.45,
+  lineHeight: 1.5,
   align: "center",
   color: "#111111",
   strokeColor: "#FFFFFF",

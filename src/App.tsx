@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect } from "react";
 import { SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { InteractiveCanvas } from "@/components/canvas/InteractiveCanvas";
+import { ToastStack } from "@/components/common/ToastStack";
 import { RightInspector } from "@/components/editor/RightInspector";
 import { PagesSidebar } from "@/components/layout/PagesSidebar";
 import { TopToolbar } from "@/components/layout/TopToolbar";
@@ -25,7 +26,6 @@ export const App: React.FC = () => {
   const settingsOpen = useStudioStore((s) => s.settingsOpen);
   const exportOpen = useStudioStore((s) => s.exportOpen);
   const shortcutsOpen = useStudioStore((s) => s.shortcutsOpen);
-  const toast = useStudioStore((s) => s.toast);
   const bootstrap = useStudioStore((s) => s.bootstrap);
   const checkForUpdates = useStudioStore((s) => s.checkForUpdates);
   const undo = useStudioStore((s) => s.undo);
@@ -48,6 +48,18 @@ export const App: React.FC = () => {
       const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.code === "Backslash") {
+          if (
+            st.project &&
+            !st.settingsOpen &&
+            !st.shortcutsOpen &&
+            !st.exportOpen
+          ) {
+            e.preventDefault();
+            st.toggleZenCanvas();
+            return;
+          }
+        }
         if (e.code === "KeyE" || e.key.toLowerCase() === "e") {
           if (
             st.project &&
@@ -158,21 +170,7 @@ export const App: React.FC = () => {
         {shortcutsOpen && <ShortcutsOverlay />}
       </Suspense>
 
-      {/* Studio Toast */}
-      {toast && (
-        <div
-          role="status"
-          className={`fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl border text-xs font-medium shadow-2xl transition-all ${
-            toast.type === "error"
-              ? "bg-red-950/95 border-red-500/50 text-red-100"
-              : toast.type === "success"
-              ? "bg-emerald-950/95 border-emerald-500/50 text-emerald-100"
-              : "bg-zinc-900/95 border-zinc-700 text-zinc-100"
-          }`}
-        >
-          {toast.text}
-        </div>
-      )}
+      <ToastStack />
     </div>
   );
 };

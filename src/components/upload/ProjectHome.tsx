@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   ArrowSquareOut,
@@ -11,6 +11,7 @@ import {
   GearSix,
   Images,
   ListPlus,
+  MagnifyingGlass,
   Moon,
   Sparkle,
   SpinnerGap,
@@ -18,6 +19,7 @@ import {
   TerminalWindow,
   Trash,
   UploadSimple,
+  X,
 } from "@phosphor-icons/react";
 import { BatchQueuePanel } from "@/components/upload/BatchQueuePanel";
 import { engineApi } from "@/services/api";
@@ -55,7 +57,59 @@ export const ProjectHome: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [newName, setNewName] = useState("");
   const [direction, setDirection] = useState<"rtl" | "ltr">("rtl");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
+  const [showGuide, setShowGuide] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [chapterFilter, setChapterFilter] = useState<"all" | "untranslated">("all");
+  const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const guideVisible = recentProjects.length === 0 || showGuide;
+  const filteredProjects = recentProjects.filter((p) => {
+    if (chapterFilter === "untranslated" && p.translatedCount >= p.pageCount) return false;
+    if (searchQuery.trim()) {
+      return p.name.toLowerCase().includes(searchQuery.trim().toLowerCase());
+    }
+    return true;
+  });
+
+  const handleOpenProject = async (id: string, name: string) => {
+    if (openingProjectId) return;
+    setOpeningProjectId(id);
+    try {
+      await openProject(id);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : `Failed to open "${name}"`,
+        "error"
+      );
+    } finally {
+      setOpeningProjectId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setConfirmDeleteId(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmDeleteId]);
+
+  const handleConfirmDeleteProject = async (id: string, name: string) => {
+    setDeletingProjectId(id);
+    try {
+      await deleteProject(id);
+      setConfirmDeleteId(null);
+      showToast(`Deleted "${name}".`, "info");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to delete chapter", "error");
+    } finally {
+      setDeletingProjectId(null);
+    }
+  };
 
   const installedNeuralCount = models.filter((m) => !m.builtin && m.installed).length;
   const totalNeuralCount = models.filter((m) => !m.builtin).length;
@@ -207,10 +261,10 @@ export const ProjectHome: React.FC = () => {
           )}
           {health && (
             <span
-              className="hidden md:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface whitespace-nowrap"
+              className="hidden xl:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface whitespace-nowrap"
               title="Local ONNX Runtime acceleration backend"
             >
-              <Cpu size={14} className="text-emerald-500 shrink-0" aria-hidden="true" />
+              <Cpu size={14} className="text-[var(--color-success-text)] shrink-0" aria-hidden="true" />
               <span className="truncate max-w-[160px]">{health.runtime.activeLabel}</span>
             </span>
           )}
@@ -219,7 +273,7 @@ export const ProjectHome: React.FC = () => {
             <button
               type="button"
               onClick={() => setSettingsOpen(true, "providers")}
-              className="hidden sm:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors whitespace-nowrap"
+              className="hidden xl:inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors whitespace-nowrap"
             >
               <TerminalWindow
                 size={14}
@@ -267,50 +321,63 @@ export const ProjectHome: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto studio-canvas-bg px-6 py-7">
-        <div className="max-w-5xl mx-auto space-y-6 studio-enter">
-          {/* Workflow Strip */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-            {WORKFLOW_STEPS.map((step, i) => (
-              <div
-                key={step.num}
-                className="rounded-xl border studio-card px-3.5 py-2.5 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]">
-                      {step.num}
-                    </span>
-                    <span className="text-xs font-heading font-semibold truncate">
-                      {step.title}
-                    </span>
+      <main className="flex-1 overflow-y-auto studio-canvas-bg px-5 py-5">
+        <div className="max-w-5xl mx-auto space-y-4 studio-enter">
+          {/* Workflow Strip (auto-collapses once chapters exist so Recent Chapters appear above the fold) */}
+          {guideVisible && (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+              {WORKFLOW_STEPS.map((step, i) => (
+                <div
+                  key={step.num}
+                  className="rounded-xl border studio-card px-3.5 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]">
+                        {step.num}
+                      </span>
+                      <span className="text-xs font-heading font-semibold truncate">
+                        {step.title}
+                      </span>
+                    </div>
+                    <p className="text-[11px] studio-muted mt-1 truncate">{step.desc}</p>
                   </div>
-                  <p className="text-[11px] studio-muted mt-1 truncate">{step.desc}</p>
+                  {i < WORKFLOW_STEPS.length - 1 && (
+                    <ArrowRight
+                      size={13}
+                      className="studio-muted shrink-0 hidden md:block"
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
-                {i < WORKFLOW_STEPS.length - 1 && (
-                  <ArrowRight
-                    size={13}
-                    className="studio-muted shrink-0 hidden md:block"
-                    aria-hidden="true"
-                  />
-                )}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
           {/* Quick Start Upload Card */}
-          <section className="rounded-2xl border studio-card p-6 shadow-xl">
-            <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
+          <section className="rounded-2xl border studio-card p-5 shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
               <div className="min-w-0">
-                <h2 className="text-lg font-heading font-bold tracking-tight flex items-center gap-2">
-                  <Sparkle
-                    size={18}
-                    className="text-[var(--color-brand)] shrink-0"
-                    weight="duotone"
-                    aria-hidden="true"
-                  />
-                  <span>Start a New Manga Chapter</span>
-                </h2>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h2 className="text-lg font-heading font-bold tracking-tight flex items-center gap-2">
+                    <Sparkle
+                      size={18}
+                      className="text-[var(--color-brand)] shrink-0"
+                      weight="duotone"
+                      aria-hidden="true"
+                    />
+                    <span>Start a New Manga Chapter</span>
+                  </h2>
+                  {recentProjects.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowGuide((v) => !v)}
+                      className="text-[11px] px-2 py-0.5 rounded-md border studio-surface studio-muted hover:text-[var(--color-foreground)] cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      {showGuide ? "Hide guide" : "How it works"}
+                    </button>
+                  )}
+                </div>
                 <p className="text-xs studio-muted mt-1">
                   Drop English manga pages, chapter folders, or ZIP/CBZ archives — locally auto-saved with zero login.
                 </p>
@@ -367,11 +434,12 @@ export const ProjectHome: React.FC = () => {
               onDrop={(e) => {
                 e.preventDefault();
                 setDragging(false);
+                if (busy) return;
                 if (e.dataTransfer.files?.length) {
                   void handleCreateAndImportFiles(e.dataTransfer.files);
                 }
               }}
-              className={`rounded-xl border-2 border-dashed p-9 text-center transition-colors ${
+              className={`group/drop rounded-xl border-2 border-dashed p-6 text-center transition-colors ${
                 dragging
                   ? "border-[var(--color-brand)] bg-[var(--color-brand-soft)]"
                   : "border-[var(--color-border)] bg-[var(--color-primary)]/60 hover:border-[var(--color-border-strong)]"
@@ -391,8 +459,49 @@ export const ProjectHome: React.FC = () => {
                 }}
               />
 
-              <div className="w-12 h-12 rounded-xl border studio-card mx-auto mb-3 flex items-center justify-center text-[var(--color-brand)] shadow-sm">
-                <UploadSimple size={24} weight="duotone" aria-hidden="true" />
+              <div className="relative mx-auto mb-4 w-16 h-16 flex items-center justify-center">
+                {/* Subtle stacked manga-page silhouettes behind the emblem */}
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-1 rounded-xl border border-[var(--color-border-strong)]/60 bg-[var(--color-card)] -rotate-6 transition-transform duration-200 motion-reduce:transition-none ${
+                    dragging
+                      ? "-rotate-12 -translate-x-1.5 border-[var(--color-brand)]/50"
+                      : "group-hover/drop:-rotate-9 group-hover/drop:-translate-x-0.5"
+                  }`}
+                />
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-1 rounded-xl border border-[var(--color-border-strong)]/60 bg-[var(--color-card)] rotate-6 transition-transform duration-200 motion-reduce:transition-none ${
+                    dragging
+                      ? "rotate-12 translate-x-1.5 border-[var(--color-brand)]/50"
+                      : "group-hover/drop:rotate-9 group-hover/drop:translate-x-0.5"
+                  }`}
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handlePickNativeFiles}
+                  aria-label="Select manga images, ZIP, or CBZ archives"
+                  title="Click to select manga images or ZIP / CBZ archive"
+                  className={`relative z-10 w-14 h-14 rounded-2xl border flex items-center justify-center cursor-pointer disabled:cursor-default transition-all duration-200 motion-reduce:transition-none ${
+                    dragging
+                      ? "border-[var(--color-brand)] bg-[var(--color-brand)] text-[var(--color-on-brand)] scale-105 shadow-[0_10px_28px_-6px_rgba(245,158,11,0.55)]"
+                      : "border-[var(--color-brand)]/45 bg-[var(--color-brand-soft)] text-[var(--color-brand)] shadow-[0_8px_22px_-8px_rgba(245,158,11,0.35)] group-hover/drop:border-[var(--color-brand)] group-hover/drop:-translate-y-0.5"
+                  }`}
+                >
+                  {busy ? (
+                    <SpinnerGap size={26} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <UploadSimple
+                      size={26}
+                      weight="bold"
+                      className={`transition-transform duration-200 motion-reduce:transition-none ${
+                        dragging ? "-translate-y-0.5 scale-105" : "group-hover/drop:-translate-y-0.5"
+                      }`}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
               </div>
 
               <p className="text-sm font-heading font-semibold">
@@ -462,41 +571,115 @@ export const ProjectHome: React.FC = () => {
                 <FileArchive size={16} className="studio-muted" aria-hidden="true" />
                 <span>Recent Local Chapters ({recentProjects.length})</span>
               </h3>
-              {recentProjects.some((p) => p.translatedCount < p.pageCount) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const pending = recentProjects
-                      .filter((p) => p.translatedCount < p.pageCount)
-                      .map((p) => ({
-                        id: p.id,
-                        name: p.name,
-                        pageCount: p.pageCount,
-                      }));
-                    enqueueChapters(pending);
-                    showToast(`Queued ${pending.length} untranslated chapter(s).`, "info");
-                    document
-                      .getElementById("batch-queue-panel")
-                      ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors whitespace-nowrap"
-                >
-                  <ListPlus size={14} className="text-[var(--color-brand)]" aria-hidden="true" />
-                  <span>Queue Untranslated</span>
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {recentProjects.length > 4 && (
+                  <>
+                    <div className="relative flex items-center">
+                      <MagnifyingGlass
+                        size={13}
+                        className="absolute left-2 studio-muted pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        aria-label="Search chapters"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search chapters..."
+                        className="h-7 pl-7 pr-6 rounded-md studio-input text-xs w-44"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery("")}
+                          aria-label="Clear search"
+                          className="absolute right-1.5 studio-muted hover:text-[var(--color-foreground)] cursor-pointer"
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="inline-flex rounded-md border border-[var(--color-border)] bg-[var(--color-primary)] p-0.5 text-[11px]">
+                      {(
+                        [
+                          ["all", "All"],
+                          ["untranslated", "Untranslated"],
+                        ] as const
+                      ).map(([fId, label]) => (
+                        <button
+                          key={fId}
+                          type="button"
+                          aria-pressed={chapterFilter === fId}
+                          onClick={() => setChapterFilter(fId)}
+                          className={`px-2 py-0.5 rounded cursor-pointer transition-colors whitespace-nowrap ${
+                            chapterFilter === fId
+                              ? "bg-[var(--color-secondary)] text-[var(--color-brand-text)] font-semibold"
+                              : "studio-muted hover:text-[var(--color-foreground)]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+                {recentProjects.some((p) => p.translatedCount < p.pageCount) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pending = recentProjects
+                        .filter((p) => p.translatedCount < p.pageCount)
+                        .map((p) => ({
+                          id: p.id,
+                          name: p.name,
+                          pageCount: p.pageCount,
+                        }));
+                      enqueueChapters(pending);
+                      showToast(`Queued ${pending.length} untranslated chapter(s).`, "info");
+                      const prefersReduced =
+                        typeof window !== "undefined" &&
+                        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+                      document
+                        .getElementById("batch-queue-panel")
+                        ?.scrollIntoView({
+                          behavior: prefersReduced ? "auto" : "smooth",
+                          block: "nearest",
+                        });
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    <ListPlus size={14} className="text-[var(--color-brand)]" aria-hidden="true" />
+                    <span>Queue Untranslated</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {recentProjects.length === 0 ? (
               <div className="rounded-xl border studio-card p-8 text-center text-xs studio-muted">
                 No saved chapters yet. Drop manga images above to begin translating English → Burmese.
               </div>
+            ) : filteredProjects.length === 0 ? (
+              <div className="rounded-xl border studio-card p-6 text-center text-xs studio-muted space-y-2">
+                <p>No chapters match your current search or filter.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setChapterFilter("all");
+                  }}
+                  className="text-[var(--color-brand-text)] underline cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {recentProjects.map((proj) => {
+                {filteredProjects.map((proj) => {
                   const pct = proj.pageCount
                     ? Math.round((proj.translatedCount / proj.pageCount) * 100)
                     : 0;
+                  const isOpening = openingProjectId === proj.id;
                   return (
                     <div
                       key={proj.id}
@@ -504,9 +687,19 @@ export const ProjectHome: React.FC = () => {
                     >
                       <button
                         type="button"
-                        onClick={() => void openProject(proj.id)}
-                        className="aspect-[16/10] w-full bg-[var(--color-primary)] relative overflow-hidden cursor-pointer text-left"
+                        disabled={Boolean(openingProjectId)}
+                        onClick={() => void handleOpenProject(proj.id, proj.name)}
+                        className="aspect-[16/10] w-full bg-[var(--color-primary)] relative overflow-hidden cursor-pointer disabled:cursor-wait text-left"
                       >
+                        {isOpening && (
+                          <div className="absolute inset-0 z-10 bg-[var(--color-scrim)] flex items-center justify-center">
+                            <SpinnerGap
+                              size={24}
+                              className="animate-spin text-white"
+                              aria-hidden="true"
+                            />
+                          </div>
+                        )}
                         {proj.coverPageId || proj.coverFile ? (
                           <img
                             src={
@@ -546,8 +739,9 @@ export const ProjectHome: React.FC = () => {
                       <div className="p-3.5 flex items-center justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => void openProject(proj.id)}
-                          className="min-w-0 text-left cursor-pointer flex-1"
+                          disabled={Boolean(openingProjectId)}
+                          onClick={() => void handleOpenProject(proj.id, proj.name)}
+                          className="min-w-0 text-left cursor-pointer disabled:cursor-wait flex-1"
                         >
                           <div className="text-sm font-heading font-semibold truncate">
                             {proj.name}
@@ -558,64 +752,88 @@ export const ProjectHome: React.FC = () => {
                         </button>
 
                         <div className="flex items-center gap-1 shrink-0">
-                          {(() => {
-                            const queuedItem = batchQueue.items.find(
-                              (it) => it.projectId === proj.id
-                            );
-                            const isActive =
-                              queuedItem?.status === "translating" ||
-                              queuedItem?.status === "exporting";
-                            return (
+                          {confirmDeleteId === proj.id ? (
+                            <>
                               <button
                                 type="button"
-                                disabled={isActive}
-                                onClick={() => {
-                                  if (queuedItem) {
-                                    removeFromBatchQueue(proj.id);
-                                  } else {
-                                    enqueueChapters([
-                                      {
-                                        id: proj.id,
-                                        name: proj.name,
-                                        pageCount: proj.pageCount,
-                                      },
-                                    ]);
-                                  }
-                                }}
-                                title={
-                                  queuedItem
-                                    ? "Remove from Multi-Chapter Batch Queue"
-                                    : "Add chapter to Multi-Chapter Batch Queue"
-                                }
-                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
-                                  queuedItem
-                                    ? "border-[var(--color-brand)]/50 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]"
-                                    : "studio-surface studio-muted hover:text-[var(--color-foreground)] hover:border-[var(--color-border-strong)]"
-                                }`}
+                                disabled={deletingProjectId === proj.id}
+                                onClick={() => void handleConfirmDeleteProject(proj.id, proj.name)}
+                                className="px-2 py-1 rounded-md border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger-text)] text-[11px] font-semibold cursor-pointer disabled:opacity-50 hover:opacity-90 transition-opacity whitespace-nowrap"
                               >
-                                {queuedItem ? (
-                                  <>
-                                    <Check size={12} weight="bold" aria-hidden="true" />
-                                    <span>Queued</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <ListPlus size={12} aria-hidden="true" />
-                                    <span>Queue</span>
-                                  </>
-                                )}
+                                {deletingProjectId === proj.id ? "Deleting..." : "Confirm Delete"}
                               </button>
-                            );
-                          })()}
+                              <button
+                                type="button"
+                                disabled={deletingProjectId === proj.id}
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1 rounded-md border studio-surface studio-muted hover:text-[var(--color-foreground)] text-[11px] cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {(() => {
+                                const queuedItem = batchQueue.items.find(
+                                  (it) => it.projectId === proj.id
+                                );
+                                const isActive =
+                                  queuedItem?.status === "translating" ||
+                                  queuedItem?.status === "exporting";
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={isActive}
+                                    onClick={() => {
+                                      if (queuedItem) {
+                                        removeFromBatchQueue(proj.id);
+                                      } else {
+                                        enqueueChapters([
+                                          {
+                                            id: proj.id,
+                                            name: proj.name,
+                                            pageCount: proj.pageCount,
+                                          },
+                                        ]);
+                                      }
+                                    }}
+                                    title={
+                                      queuedItem
+                                        ? "Remove from Multi-Chapter Batch Queue"
+                                        : "Add chapter to Multi-Chapter Batch Queue"
+                                    }
+                                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
+                                      queuedItem
+                                        ? "border-[var(--color-brand)]/50 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]"
+                                        : "studio-surface studio-muted hover:text-[var(--color-foreground)] hover:border-[var(--color-border-strong)]"
+                                    }`}
+                                  >
+                                    {queuedItem ? (
+                                      <>
+                                        <Check size={12} weight="bold" aria-hidden="true" />
+                                        <span>Queued</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <ListPlus size={12} aria-hidden="true" />
+                                        <span>Queue</span>
+                                      </>
+                                    )}
+                                  </button>
+                                );
+                              })()}
 
-                          <button
-                            type="button"
-                            onClick={() => void deleteProject(proj.id)}
-                            aria-label={`Delete project ${proj.name}`}
-                            className="p-1.5 rounded-md studio-muted hover:text-red-500 hover:bg-red-500/10 cursor-pointer transition-colors shrink-0"
-                          >
-                            <Trash size={15} aria-hidden="true" />
-                          </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(proj.id)}
+                                aria-label={`Delete project ${proj.name}`}
+                                title="Delete chapter"
+                                className="p-1.5 rounded-md studio-muted hover:text-[var(--color-danger-text)] hover:bg-[var(--color-danger-bg)] cursor-pointer transition-colors shrink-0"
+                              >
+                                <Trash size={15} aria-hidden="true" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>

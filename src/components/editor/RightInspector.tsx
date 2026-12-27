@@ -2,11 +2,15 @@ import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useSt
 import {
   ArrowsClockwise,
   BookBookmark,
+  CaretDown,
+  CaretRight,
+  CaretUp,
   CheckCircle,
   Eye,
   Funnel,
   MagnifyingGlass,
   PaintBrush,
+  PencilSimple,
   Plus,
   SkipForward,
   TextAlignCenter,
@@ -29,15 +33,82 @@ import {
   type TranslationTone,
 } from "@/types";
 
+interface BufferedAxisInputProps {
+  axis: "x" | "y" | "w" | "h";
+  value: number;
+  min: number;
+  max?: number;
+  onCommit: (nextVal: number) => void;
+}
+
+const BufferedAxisInput: React.FC<BufferedAxisInputProps> = ({
+  axis,
+  value,
+  min,
+  max,
+  onCommit,
+}) => {
+  const rounded = Math.round(value);
+  const [draft, setDraft] = useState(String(rounded));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(rounded));
+    }
+  }, [rounded, focused]);
+
+  const commit = () => {
+    const parsed = Number(draft.trim());
+    if (!draft.trim() || !Number.isFinite(parsed)) {
+      setDraft(String(rounded));
+      return;
+    }
+    let next = Math.max(min, Math.round(parsed));
+    if (max !== undefined) next = Math.min(Math.max(min, Math.round(max)), next);
+    setDraft(String(next));
+    if (next !== rounded) onCommit(next);
+  };
+
+  return (
+    <label className="space-y-0.5">
+      <span className="text-[10px] uppercase font-mono studio-muted block">{axis}</span>
+      <input
+        type="number"
+        aria-label={`Box ${axis.toUpperCase()} coordinate`}
+        value={draft}
+        onFocus={() => setFocused(true)}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => {
+          setFocused(false);
+          commit();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.currentTarget.blur();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            setDraft(String(rounded));
+            e.currentTarget.blur();
+          }
+        }}
+        className="w-full h-7 px-1.5 rounded studio-input font-mono text-[11px]"
+      />
+    </label>
+  );
+};
+
 interface RegionCardProps {
   pageId: string;
   reg: TextRegion;
   idx: number;
   isSelected: boolean;
   isBusy: boolean;
+  isPinnedOutsideIssues: boolean;
   qaIssues: QaIssue[];
   onSelect: (regionId: string) => void;
-  onStepBubble: (regionId: string, delta: 1 | -1) => void;
+  onStepBubble: (regionId: string, delta: 1 | -1) => boolean;
   onUpdate: (pageId: string, regionId: string, patch: Partial<TextRegion>) => void;
   onRetranslate: (regionId: string, useVision: boolean) => void;
   onDelete: (pageId: string, regionId: string) => void;
@@ -50,6 +121,7 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
     idx,
     isSelected,
     isBusy,
+    isPinnedOutsideIssues,
     qaIssues,
     onSelect,
     onStepBubble,
@@ -57,13 +129,16 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
     onRetranslate,
     onDelete,
   }) => {
+    const [editingEnglish, setEditingEnglish] = useState(false);
+    const showEnglishEditor = editingEnglish || !reg.englishText.trim();
+
     return (
       <div
         data-region-id={reg.id}
         onClick={() => onSelect(reg.id)}
         style={{
           contentVisibility: "auto",
-          containIntrinsicSize: "310px 218px",
+          containIntrinsicSize: "310px 156px",
         }}
         className={`rounded-xl border p-2.5 transition-colors cursor-pointer contain-[layout_style_paint] ${
           isSelected
@@ -87,13 +162,21 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
             <span className="text-[10px] uppercase tracking-wider studio-muted truncate">
               {reg.regionType}
             </span>
+            {isPinnedOutsideIssues && (
+              <span
+                title="Shown because you selected this clean bubble while Issues Only filter is active"
+                className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--color-info-border)] bg-[var(--color-info-bg)] text-[var(--color-info-text)] font-medium whitespace-nowrap"
+              >
+                Selected (clean)
+              </span>
+            )}
             {qaIssues.slice(0, 2).map((issue) => (
               <span
                 key={issue.code}
                 title={issue.detail}
                 className={`text-[10px] px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${
                   issue.severity === "error"
-                    ? "bg-red-500/15 text-red-400 border border-red-500/30"
+                    ? "bg-[var(--color-danger-bg)] text-[var(--color-danger-text)] border border-[var(--color-danger-border)]"
                     : "bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]"
                 }`}
               >
@@ -148,28 +231,71 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
           </div>
         </div>
 
-        <label className="block text-[10px] studio-muted mb-0.5">English OCR</label>
-        <textarea
-          rows={2}
-          value={reg.englishText}
-          onClick={(e) => e.stopPropagation()}
-          onFocus={() => {
-            if (!isSelected) onSelect(reg.id);
-          }}
-          onChange={(e) => onUpdate(pageId, reg.id, { englishText: e.target.value })}
-          placeholder="Detected English text..."
-          className="w-full rounded-md studio-input px-2 py-1.5 text-xs resize-none mb-2"
-        />
+        {showEnglishEditor ? (
+          <>
+            <label className="block text-[10px] studio-muted mb-0.5">English OCR</label>
+            <textarea
+              rows={2}
+              autoFocus={editingEnglish}
+              disabled={isBusy}
+              aria-label={`English OCR for bubble ${idx + 1}`}
+              value={reg.englishText}
+              onClick={(e) => e.stopPropagation()}
+              onFocus={() => {
+                if (!isSelected) onSelect(reg.id);
+              }}
+              onBlur={() => setEditingEnglish(false)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setEditingEnglish(false);
+                }
+              }}
+              onChange={(e) => onUpdate(pageId, reg.id, { englishText: e.target.value })}
+              placeholder="Detected English text..."
+              className="w-full rounded-md studio-input px-2 py-1.5 text-xs resize-none mb-2 disabled:opacity-60"
+            />
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!isSelected) onSelect(reg.id);
+              setEditingEnglish(true);
+            }}
+            title="Click to edit English OCR"
+            className="w-full mb-1.5 rounded-md border border-transparent hover:border-[var(--color-border-strong)] bg-[var(--color-primary)]/70 px-2 py-1 text-left flex items-start justify-between gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+          >
+            <span className="text-[11px] studio-muted line-clamp-2 leading-snug min-w-0 flex-1">
+              {reg.englishText}
+            </span>
+            <PencilSimple size={11} className="studio-muted shrink-0 mt-0.5" aria-hidden="true" />
+          </button>
+        )}
 
-        <div className="flex items-center justify-between mb-0.5">
+        <div className="flex items-center justify-between mb-0.5 gap-2">
           <label className="text-[10px] font-semibold text-[var(--color-brand-text)]">
             Burmese (Myanmar Unicode)
           </label>
-          <span className="text-[10px] font-mono studio-muted">{reg.burmeseText.length} chars</span>
+          <div className="flex items-center gap-1.5">
+            {isBusy && (
+              <span className="text-[10px] font-medium text-[var(--color-info-text)] whitespace-nowrap">
+                Updating...
+              </span>
+            )}
+            <span className="text-[10px] font-mono studio-muted">
+              {reg.burmeseText.length} chars
+            </span>
+          </div>
         </div>
         <textarea
           data-burmese-input={reg.id}
           rows={3}
+          disabled={isBusy}
+          aria-label={`Burmese translation for bubble ${idx + 1}`}
           value={reg.burmeseText}
           onClick={(e) => e.stopPropagation()}
           onFocus={() => {
@@ -177,13 +303,14 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
           }}
           onKeyDown={(e) => {
             if (e.key === "Tab") {
-              e.preventDefault();
-              onStepBubble(reg.id, e.shiftKey ? -1 : 1);
+              if (onStepBubble(reg.id, e.shiftKey ? -1 : 1)) {
+                e.preventDefault();
+              }
             }
           }}
           onChange={(e) => onUpdate(pageId, reg.id, { burmeseText: e.target.value })}
           placeholder="မြန်မာဘာသာပြန် ရေးထည့်ပါ..."
-          className="w-full rounded-md studio-input px-2.5 py-2 text-sm font-myanmar resize-y"
+          className="w-full rounded-md studio-input px-2.5 py-2 text-sm font-myanmar resize-y disabled:opacity-60"
         />
       </div>
     );
@@ -201,6 +328,7 @@ export const RightInspector: React.FC = () => {
   const page = useStudioStore((s) =>
     s.project?.pages.find((p) => p.id === deferredPageId) ?? null
   );
+  const projectPages = useStudioStore((s) => s.project?.pages ?? null);
   const projectTone = useStudioStore((s) => s.project?.tone ?? "colloquial");
   const projectGlossary = useStudioStore((s) => s.project?.glossary ?? []);
   const projectKeepNames = useStudioStore(
@@ -217,6 +345,10 @@ export const RightInspector: React.FC = () => {
   const setActivePage = useStudioStore((s) => s.setActivePage);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const setRightTab = useStudioStore((s) => s.setRightTab);
+  const rightSidebarCollapsed = useStudioStore((s) => s.rightSidebarCollapsed);
+  const rightSidebarWidth = useStudioStore((s) => s.rightSidebarWidth);
+  const toggleRightSidebar = useStudioStore((s) => s.toggleRightSidebar);
+  const setRightSidebarWidth = useStudioStore((s) => s.setRightSidebarWidth);
   const updateRegion = useStudioStore((s) => s.updateRegion);
   const updateRegionStyle = useStudioStore((s) => s.updateRegionStyle);
   const applyStyleToPage = useStudioStore((s) => s.applyStyleToPage);
@@ -241,16 +373,43 @@ export const RightInspector: React.FC = () => {
   const [findField, setFindField] = useState<"burmese" | "english">("burmese");
   const [findScope, setFindScope] = useState<"chapter" | "page">("chapter");
   const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Series Glossary creation state
+  useEffect(() => {
+    if (!findOpen) return;
+    const raf = requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [findOpen]);
+
+  // Series Glossary creation & delete confirmation state
   const [creatingSeries, setCreatingSeries] = useState(false);
   const [newSeriesName, setNewSeriesName] = useState("");
+  const [confirmDeleteSeriesId, setConfirmDeleteSeriesId] = useState<string | null>(null);
   const pendingFocusIdRef = useRef<string | null>(null);
 
   const linkedSeries = useMemo(
     () => seriesGlossaries.find((sg) => sg.id === projectSeriesId) || null,
     [seriesGlossaries, projectSeriesId]
   );
+
+  useEffect(() => {
+    setConfirmDeleteSeriesId(null);
+  }, [linkedSeries?.id]);
+
+  useEffect(() => {
+    if (!confirmDeleteSeriesId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setConfirmDeleteSeriesId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [confirmDeleteSeriesId]);
 
   const regions = useMemo(
     () => (page?.regions || []).filter((r) => !r.deleted),
@@ -270,20 +429,27 @@ export const RightInspector: React.FC = () => {
     [regions, qaMap]
   );
 
-  const displayedRegions = useMemo(
-    () => (issuesOnly ? flaggedRegions : regions),
-    [issuesOnly, flaggedRegions, regions]
-  );
+  const pinnedOutsideIssues = useMemo(() => {
+    if (!issuesOnly || !selectedRegionId) return null;
+    if (flaggedRegions.some((r) => r.id === selectedRegionId)) return null;
+    return regions.find((r) => r.id === selectedRegionId) || null;
+  }, [issuesOnly, selectedRegionId, flaggedRegions, regions]);
+
+  const displayedRegions = useMemo(() => {
+    if (!issuesOnly) return regions;
+    return pinnedOutsideIssues ? [pinnedOutsideIssues, ...flaggedRegions] : flaggedRegions;
+  }, [issuesOnly, pinnedOutsideIssues, flaggedRegions, regions]);
 
   const findMatchSummary = useMemo(() => {
-    if (!findOpen || !findQuery) return { count: 0, pageCount: 0 };
-    const proj = useStudioStore.getState().project;
-    if (!proj) return { count: 0, pageCount: 0 };
+    if (!findOpen || !findQuery || !projectPages) {
+      return { count: 0, pageCount: 0, hits: [] as Array<{ pageId: string; regionId: string }> };
+    }
     const escaped = findQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const regex = new RegExp(escaped, findCaseSensitive ? "g" : "gi");
     let count = 0;
     const pages = new Set<string>();
-    for (const pg of proj.pages) {
+    const hits: Array<{ pageId: string; regionId: string }> = [];
+    for (const pg of projectPages) {
       if (findScope === "page" && pg.id !== activePageId) continue;
       for (const r of pg.regions) {
         if (r.deleted) continue;
@@ -292,14 +458,22 @@ export const RightInspector: React.FC = () => {
         if (m && m.length > 0) {
           count += m.length;
           pages.add(pg.id);
+          hits.push({ pageId: pg.id, regionId: r.id });
         }
       }
     }
-    return { count, pageCount: pages.size };
-  }, [findOpen, findQuery, findField, findScope, findCaseSensitive, activePageId, page?.regions]);
+    return { count, pageCount: pages.size, hits };
+  }, [findOpen, findQuery, findField, findScope, findCaseSensitive, activePageId, projectPages]);
+
+  const currentFindHitIdx = useMemo(() => {
+    if (!findMatchSummary.hits.length) return -1;
+    return findMatchSummary.hits.findIndex(
+      (h) => h.pageId === activePageId && h.regionId === selectedRegionId
+    );
+  }, [findMatchSummary.hits, activePageId, selectedRegionId]);
 
   const selectedRegion = useMemo(
-    () => regions.find((r) => r.id === selectedRegionId) || regions[0] || null,
+    () => regions.find((r) => r.id === selectedRegionId) || null,
     [regions, selectedRegionId]
   );
 
@@ -359,19 +533,46 @@ export const RightInspector: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [setRightTab, findOpen]);
 
-  // Keyboard-first Tab / Shift+Tab bubble-to-bubble proofreading
+  // Keyboard-first Tab / Shift+Tab bubble-to-bubble proofreading (exits cleanly at ends so keyboard never traps)
   const handleStepBubble = useCallback(
-    (currentId: string, delta: 1 | -1) => {
+    (currentId: string, delta: 1 | -1): boolean => {
       const list = displayedRegions;
-      if (!list.length) return;
+      if (!list.length) return false;
       const curIdx = list.findIndex((r) => r.id === currentId);
-      const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + list.length) % list.length;
+      if (curIdx === -1) return false;
+      const nextIdx = curIdx + delta;
+      if (nextIdx < 0 || nextIdx >= list.length) return false;
       const target = list[nextIdx];
-      if (!target) return;
+      if (!target) return false;
       selectRegion(target.id, "inspector");
       focusBurmeseInput(target.id);
+      return true;
     },
     [displayedRegions, selectRegion, focusBurmeseInput]
+  );
+
+  const handleStepFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      const hits = findMatchSummary.hits;
+      if (!hits.length) return;
+      const nextIdx =
+        currentFindHitIdx === -1
+          ? delta === 1
+            ? 0
+            : hits.length - 1
+          : (currentFindHitIdx + delta + hits.length) % hits.length;
+      const hit = hits[nextIdx];
+      if (!hit) return;
+      setRightTab("translations");
+      if (hit.pageId === activePageId) {
+        selectRegion(hit.regionId, "inspector");
+        focusBurmeseInput(hit.regionId);
+      } else {
+        pendingFocusIdRef.current = hit.regionId;
+        setActivePage(hit.pageId);
+      }
+    },
+    [findMatchSummary.hits, currentFindHitIdx, activePageId, setRightTab, selectRegion, focusBurmeseInput, setActivePage]
   );
 
   // Jump straight to the next QA-flagged bubble across the current page or entire chapter!
@@ -486,6 +687,7 @@ export const RightInspector: React.FC = () => {
         {
           englishText: updated.englishText,
           burmeseText: updated.burmeseText,
+          ocrConfidence: updated.ocrConfidence,
           needsVisionFallback: updated.needsVisionFallback,
         },
         true
@@ -518,14 +720,68 @@ export const RightInspector: React.FC = () => {
     }, false);
   }, [activePageId]);
 
-  if (!hasProject) return null;
+  const startResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = rightSidebarWidth;
+      const prevSelect = document.body.style.userSelect;
+      const prevCursor = document.body.style.cursor;
+      document.body.style.userSelect = "none";
+      document.body.style.cursor = "col-resize";
+
+      const onMove = (ev: MouseEvent) => {
+        setRightSidebarWidth(startWidth + (startX - ev.clientX));
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        document.body.style.userSelect = prevSelect;
+        document.body.style.cursor = prevCursor;
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [rightSidebarWidth, setRightSidebarWidth]
+  );
+
+  if (!hasProject || rightSidebarCollapsed) return null;
 
   return (
-    <aside className="w-[348px] shrink-0 border-l studio-panel flex flex-col overflow-hidden">
+    <aside
+      style={{ width: rightSidebarWidth }}
+      className="relative shrink-0 border-l studio-panel flex flex-col overflow-hidden"
+    >
+      {/* Left-edge drag-resize splitter */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize inspector panel"
+        title="Drag to resize inspector (double-click to reset)"
+        onMouseDown={startResize}
+        onDoubleClick={() => setRightSidebarWidth(348)}
+        className="absolute left-0 top-0 bottom-0 w-1.5 -ml-0.5 cursor-col-resize hover:bg-[var(--color-brand)]/45 active:bg-[var(--color-brand)]/70 transition-colors z-30"
+      />
+
       {/* Tab Header */}
       <div
         role="tablist"
         aria-label="Inspector tabs"
+        onKeyDown={(e) => {
+          const order = ["translations", "style", "glossary"] as const;
+          const idx = order.indexOf(rightTab);
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            const next = order[(idx + 1) % order.length];
+            setRightTab(next);
+            document.getElementById(`inspector-tab-${next}`)?.focus();
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            const prev = order[(idx - 1 + order.length) % order.length];
+            setRightTab(prev);
+            document.getElementById(`inspector-tab-${prev}`)?.focus();
+          }
+        }}
         className="h-10 shrink-0 border-b border-[var(--color-border)] px-2 flex items-center gap-1 select-none"
       >
         {(
@@ -537,25 +793,41 @@ export const RightInspector: React.FC = () => {
         ).map(([id, label, Icon]) => (
           <button
             key={id}
+            id={`inspector-tab-${id}`}
+            aria-controls={`inspector-panel-${id}`}
             role="tab"
             aria-selected={rightTab === id}
             type="button"
             onClick={() => setRightTab(id)}
-            className={`flex-1 h-7 rounded-md text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+            className={`flex-1 min-w-0 h-7 px-1.5 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
               rightTab === id
                 ? "bg-[var(--color-secondary)] text-[var(--color-brand-text)] font-semibold"
                 : "studio-muted hover:text-[var(--color-foreground)]"
             }`}
           >
             <Icon size={14} className="shrink-0" aria-hidden="true" />
-            <span>{label}</span>
+            <span className="truncate">{label}</span>
           </button>
         ))}
+        <button
+          type="button"
+          onClick={toggleRightSidebar}
+          title="Hide Inspector sidebar"
+          aria-label="Hide Inspector sidebar"
+          className="p-1 rounded studio-muted hover:text-[var(--color-foreground)] hover:bg-[var(--color-secondary)] cursor-pointer transition-colors shrink-0"
+        >
+          <CaretRight size={13} weight="bold" aria-hidden="true" />
+        </button>
       </div>
 
       {/* TAB 1: Side-by-Side Translations */}
       {rightTab === "translations" && (
-        <div className="flex-1 flex flex-col overflow-hidden">
+        <div
+          role="tabpanel"
+          id="inspector-panel-translations"
+          aria-labelledby="inspector-tab-translations"
+          className="flex-1 flex flex-col overflow-hidden"
+        >
           {page && (
             <div className="px-3 py-2 border-b border-[var(--color-border)] space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -582,7 +854,7 @@ export const RightInspector: React.FC = () => {
                     onClick={togglePageReviewed}
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap ${
                       page.status === "done"
-                        ? "bg-emerald-500/15 text-emerald-500 border border-emerald-500/40"
+                        ? "bg-[var(--color-success-bg)] text-[var(--color-success-text)] border border-[var(--color-success-border)]"
                         : "border studio-surface hover:border-[var(--color-border-strong)]"
                     }`}
                   >
@@ -607,8 +879,8 @@ export const RightInspector: React.FC = () => {
                     issuesOnly
                       ? "border-[var(--color-brand)] bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] font-semibold"
                       : flaggedRegions.length > 0
-                      ? "border-amber-500/35 bg-amber-500/10 text-amber-400 hover:border-amber-400"
-                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                      ? "border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] text-[var(--color-warning-text)] hover:border-[var(--color-brand)]"
+                      : "border-[var(--color-success-border)] bg-[var(--color-success-bg)] text-[var(--color-success-text)]"
                   }`}
                 >
                   {flaggedRegions.length > 0 ? (
@@ -650,9 +922,17 @@ export const RightInspector: React.FC = () => {
                   </div>
                   <div className="space-y-1.5">
                     <input
+                      ref={findInputRef}
                       type="text"
+                      aria-label="Find text query"
                       value={findQuery}
                       onChange={(e) => setFindQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleStepFindMatch(e.shiftKey ? -1 : 1);
+                        }
+                      }}
                       placeholder={
                         findField === "burmese"
                           ? "Find Burmese text (e.g. အခိုင်)..."
@@ -662,10 +942,11 @@ export const RightInspector: React.FC = () => {
                     />
                     <input
                       type="text"
+                      aria-label="Replace with text"
                       value={replaceValue}
                       onChange={(e) => setReplaceValue(e.target.value)}
-                      placeholder="Replace with..."
                       className="w-full h-7 px-2 rounded studio-input text-xs font-myanmar"
+                      placeholder="Replace with..."
                     />
                   </div>
                   <div className="flex items-center justify-between gap-1.5 flex-wrap">
@@ -726,10 +1007,42 @@ export const RightInspector: React.FC = () => {
                     </button>
                   </div>
                   {findQuery && (
-                    <div className="text-[10px] studio-muted">
-                      {findMatchSummary.count > 0
-                        ? `${findMatchSummary.count} match(es) across ${findMatchSummary.pageCount} page(s)`
-                        : "No matches found"}
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex items-center justify-between gap-2 text-[10px] studio-muted"
+                    >
+                      <span className="truncate">
+                        {findMatchSummary.count > 0
+                          ? `${findMatchSummary.count} match(es) • ${findMatchSummary.pageCount} pg${
+                              currentFindHitIdx !== -1
+                                ? ` (${currentFindHitIdx + 1}/${findMatchSummary.hits.length})`
+                                : ""
+                            }`
+                          : "No matches found"}
+                      </span>
+                      {findMatchSummary.hits.length > 0 && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleStepFindMatch(-1)}
+                            aria-label="Previous match"
+                            title="Previous match (Shift+Enter)"
+                            className="p-0.5 rounded border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors"
+                          >
+                            <CaretUp size={11} weight="bold" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStepFindMatch(1)}
+                            aria-label="Next match"
+                            title="Next match (Enter)"
+                            className="p-0.5 rounded border studio-surface hover:border-[var(--color-border-strong)] cursor-pointer transition-colors"
+                          >
+                            <CaretDown size={11} weight="bold" aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -776,6 +1089,9 @@ export const RightInspector: React.FC = () => {
                     idx={realIdx === -1 ? 0 : realIdx}
                     isSelected={reg.id === selectedRegionId}
                     isBusy={busyRegionId === reg.id}
+                    isPinnedOutsideIssues={Boolean(
+                      pinnedOutsideIssues && reg.id === pinnedOutsideIssues.id
+                    )}
                     qaIssues={qaMap.get(reg.id) || []}
                     onSelect={handleSelectFromInspector}
                     onStepBubble={handleStepBubble}
@@ -798,10 +1114,27 @@ export const RightInspector: React.FC = () => {
 
       {/* TAB 2: Burmese Typography & Style Inspector */}
       {rightTab === "style" && (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs">
+        <div
+          role="tabpanel"
+          id="inspector-panel-style"
+          aria-labelledby="inspector-tab-style"
+          className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs"
+        >
           {!selectedRegion || !page ? (
-            <div className="rounded-xl border border-dashed border-[var(--color-border)] p-6 text-center studio-muted">
-              Select a text box on the canvas to customize Burmese font, size, color, position, and outline.
+            <div className="rounded-xl border border-dashed border-[var(--color-border)] p-6 text-center studio-muted space-y-3">
+              <p>
+                Select a text box on the canvas to customize Burmese font, size, color, position,
+                and outline.
+              </p>
+              {page && regions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => selectRegion(regions[0].id, "inspector")}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--color-brand)]/45 bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] text-xs font-semibold cursor-pointer hover:opacity-90 transition-opacity"
+                >
+                  Select Box #1
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -924,22 +1257,40 @@ export const RightInspector: React.FC = () => {
                         },
                       },
                     ]
-                  ).map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => updateRegionStyle(page.id, selectedRegion.id, preset.patch)}
-                      className="px-2 py-1.5 rounded-lg border studio-surface hover:border-[var(--color-brand)] hover:text-[var(--color-brand-text)] text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
+                  ).map((preset) => {
+                    const s = selectedRegion.style;
+                    const p = preset.patch;
+                    const isMatched =
+                      s.fontFamily === p.fontFamily &&
+                      Boolean(s.bold) === Boolean(p.bold) &&
+                      Boolean(s.italic) === Boolean(p.italic) &&
+                      (s.color || "").toLowerCase() === p.color.toLowerCase() &&
+                      Math.abs((s.strokeWidth || 0) - p.strokeWidth) < 0.05 &&
+                      s.align === p.align &&
+                      (s.bgOverride ?? null) === (p.bgOverride ?? null);
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        aria-pressed={isMatched}
+                        onClick={() => updateRegionStyle(page.id, selectedRegion.id, preset.patch)}
+                        className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                          isMatched
+                            ? "border-[var(--color-brand)] bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] font-semibold"
+                            : "studio-surface hover:border-[var(--color-brand)] hover:text-[var(--color-brand-text)]"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
               <div className="space-y-1.5">
                 <label className="text-[11px] studio-muted block">Myanmar Unicode Font</label>
                 <select
+                  aria-label="Myanmar Unicode font"
                   value={selectedRegion.style.fontFamily}
                   onChange={(e) =>
                     updateRegionStyle(page.id, selectedRegion.id, { fontFamily: e.target.value })
@@ -963,17 +1314,19 @@ export const RightInspector: React.FC = () => {
                     onChange={(e) =>
                       updateRegionStyle(page.id, selectedRegion.id, { autoFit: e.target.checked })
                     }
-                    className="accent-amber-500"
+                    className="accent-[var(--color-brand)]"
                   />
                 </label>
 
-                <div className={selectedRegion.style.autoFit ? "opacity-45 pointer-events-none" : ""}>
+                <div className={selectedRegion.style.autoFit ? "opacity-45" : ""}>
                   <div className="flex justify-between text-[11px] studio-muted mb-1">
                     <span>Manual Font Size</span>
                     <span className="font-mono">{selectedRegion.style.fontSize}px</span>
                   </div>
                   <input
                     type="range"
+                    aria-label="Manual font size in pixels"
+                    disabled={selectedRegion.style.autoFit}
                     min={10}
                     max={160}
                     value={selectedRegion.style.fontSize}
@@ -983,7 +1336,7 @@ export const RightInspector: React.FC = () => {
                         autoFit: false,
                       })
                     }
-                    className="w-full accent-amber-500"
+                    className="w-full accent-[var(--color-brand)] disabled:cursor-not-allowed"
                   />
                 </div>
 
@@ -994,8 +1347,9 @@ export const RightInspector: React.FC = () => {
                   </div>
                   <input
                     type="range"
+                    aria-label="Myanmar line height multiplier"
                     min={1.2}
-                    max={1.9}
+                    max={2.0}
                     step={0.05}
                     value={selectedRegion.style.lineHeight}
                     onChange={(e) =>
@@ -1003,7 +1357,7 @@ export const RightInspector: React.FC = () => {
                         lineHeight: Number(e.target.value),
                       })
                     }
-                    className="w-full accent-amber-500"
+                    className="w-full accent-[var(--color-brand)]"
                   />
                 </div>
 
@@ -1014,6 +1368,7 @@ export const RightInspector: React.FC = () => {
                   </div>
                   <input
                     type="range"
+                    aria-label="Inner bubble padding in pixels"
                     min={2}
                     max={28}
                     value={selectedRegion.style.padding}
@@ -1022,7 +1377,7 @@ export const RightInspector: React.FC = () => {
                         padding: Number(e.target.value),
                       })
                     }
-                    className="w-full accent-amber-500"
+                    className="w-full accent-[var(--color-brand)]"
                   />
                 </div>
               </div>
@@ -1137,6 +1492,7 @@ export const RightInspector: React.FC = () => {
                   </div>
                   <input
                     type="range"
+                    aria-label="Outline width in pixels"
                     min={0}
                     max={6}
                     step={0.5}
@@ -1146,7 +1502,7 @@ export const RightInspector: React.FC = () => {
                         strokeWidth: Number(e.target.value),
                       })
                     }
-                    className="w-full accent-amber-500"
+                    className="w-full accent-[var(--color-brand)]"
                   />
                 </div>
 
@@ -1187,28 +1543,29 @@ export const RightInspector: React.FC = () => {
                 </div>
                 <div className="grid grid-cols-4 gap-1.5">
                   {(["x", "y", "w", "h"] as const).map((axis) => (
-                    <label key={axis} className="space-y-0.5">
-                      <span className="text-[10px] uppercase font-mono studio-muted block">
-                        {axis}
-                      </span>
-                      <input
-                        type="number"
-                        value={Math.round(selectedRegion.box[axis])}
-                        onChange={(e) => {
-                          const val = Math.max(
-                            axis === "w" || axis === "h" ? 24 : 0,
-                            Number(e.target.value) || 0
-                          );
-                          updateRegion(
-                            page.id,
-                            selectedRegion.id,
-                            { box: { ...selectedRegion.box, [axis]: val } },
-                            true
-                          );
-                        }}
-                        className="w-full h-7 px-1.5 rounded studio-input font-mono text-[11px]"
-                      />
-                    </label>
+                    <BufferedAxisInput
+                      key={`${selectedRegion.id}-${axis}`}
+                      axis={axis}
+                      value={selectedRegion.box[axis]}
+                      min={axis === "w" || axis === "h" ? 24 : 0}
+                      max={
+                        axis === "x"
+                          ? Math.max(0, page.width - selectedRegion.box.w)
+                          : axis === "y"
+                          ? Math.max(0, page.height - selectedRegion.box.h)
+                          : axis === "w"
+                          ? page.width - selectedRegion.box.x
+                          : page.height - selectedRegion.box.y
+                      }
+                      onCommit={(val) =>
+                        updateRegion(
+                          page.id,
+                          selectedRegion.id,
+                          { box: { ...selectedRegion.box, [axis]: val } },
+                          true
+                        )
+                      }
+                    />
                   ))}
                 </div>
 
@@ -1238,6 +1595,7 @@ export const RightInspector: React.FC = () => {
                     ))}
                     <input
                       type="range"
+                      aria-label="Text rotation angle in degrees"
                       min={-180}
                       max={180}
                       step={5}
@@ -1247,7 +1605,7 @@ export const RightInspector: React.FC = () => {
                           rotation: Number(e.target.value),
                         })
                       }
-                      className="flex-1 accent-amber-500"
+                      className="flex-1 accent-[var(--color-brand)]"
                     />
                   </div>
                 </div>
@@ -1259,7 +1617,12 @@ export const RightInspector: React.FC = () => {
 
       {/* TAB 3: Glossary, Keep Names & Manga Tone */}
       {rightTab === "glossary" && (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs">
+        <div
+          role="tabpanel"
+          id="inspector-panel-glossary"
+          aria-labelledby="inspector-tab-glossary"
+          className="flex-1 overflow-y-auto p-3.5 space-y-4 text-xs"
+        >
           {/* Keep Character Names in English Toggle */}
           <div className="rounded-xl border studio-card p-3 space-y-2">
             <div className="flex items-start justify-between gap-2.5">
@@ -1365,15 +1728,56 @@ export const RightInspector: React.FC = () => {
               {linkedSeries && (
                 <button
                   type="button"
-                  onClick={() => void deleteSeriesGlossary(linkedSeries.id)}
+                  onClick={() => setConfirmDeleteSeriesId(linkedSeries.id)}
                   title={`Delete "${linkedSeries.name}" shared glossary`}
                   aria-label="Delete shared series glossary"
-                  className="p-1.5 rounded-lg border studio-surface studio-muted hover:text-red-500 hover:border-red-500/40 cursor-pointer shrink-0"
+                  className="p-1.5 rounded-lg border studio-surface studio-muted hover:text-[var(--color-danger-text)] hover:border-[var(--color-danger-border)] cursor-pointer shrink-0 transition-colors"
                 >
                   <Trash size={13} aria-hidden="true" />
                 </button>
               )}
             </div>
+
+            {linkedSeries && confirmDeleteSeriesId === linkedSeries.id && (
+              <div className="rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-[var(--color-danger-text)] min-w-0 break-words">
+                  Delete &ldquo;{linkedSeries.name}&rdquo; for all linked chapters?
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = linkedSeries;
+                      setConfirmDeleteSeriesId(null);
+                      void deleteSeriesGlossary(target.id)
+                        .then(() => {
+                          useStudioStore
+                            .getState()
+                            .showToast(`Deleted "${target.name}" glossary.`, "info");
+                        })
+                        .catch((err) => {
+                          useStudioStore
+                            .getState()
+                            .showToast(
+                              err instanceof Error ? err.message : "Failed to delete glossary",
+                              "error"
+                            );
+                        });
+                    }}
+                    className="px-2 py-0.5 rounded bg-[var(--color-destructive)] text-white font-semibold hover:opacity-90 cursor-pointer transition-opacity whitespace-nowrap"
+                  >
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteSeriesId(null)}
+                    className="px-2 py-0.5 rounded border studio-card hover:bg-[var(--color-secondary)] cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
 
             {linkedSeries && (
               <div className="space-y-2 pt-1 border-t border-[var(--color-border)]">
@@ -1448,9 +1852,12 @@ export const RightInspector: React.FC = () => {
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-[11px] font-heading font-bold block">
+            <div className="text-[11px] font-heading font-bold">
               Burmese Manga Tone & Register
-            </label>
+            </div>
+            <p className="text-[10px] studio-muted">
+              Applies to new &amp; re-translated bubbles.
+            </p>
             <div className="grid grid-cols-1 gap-1.5">
               {(
                 [

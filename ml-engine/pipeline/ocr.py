@@ -88,10 +88,22 @@ class RapidOCREngine(BaseOCR):
                 # Disable 180° angle classifier (`use_cls=False`) so short uppercase comic words
                 # never flip upside-down, and use English-dedicated PP-OCRv3 rec when available
                 # for accurate English word spacing and zero CJK character hallucinations.
+                # Raise det_limit_side_len from 736 -> 1280 and relax det_box_thresh to 0.42 so
+                # tiny 2-3 letter bubbles (like "IT...") aren't dropped before OCR, with no false
+                # positives or speed loss in 5-page benchmarks.
                 if en_rec_path:
-                    self._engine = RapidOCR(use_cls=False, rec_model_path=en_rec_path)
+                    self._engine = RapidOCR(
+                        use_cls=False,
+                        rec_model_path=en_rec_path,
+                        det_limit_side_len=1280,
+                        det_box_thresh=0.42,
+                    )
                 else:
-                    self._engine = RapidOCR(use_cls=False)
+                    self._engine = RapidOCR(
+                        use_cls=False,
+                        det_limit_side_len=1280,
+                        det_box_thresh=0.42,
+                    )
                 self._loaded_rec_path = en_rec_path
             return self._engine
 

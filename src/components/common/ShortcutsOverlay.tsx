@@ -1,81 +1,33 @@
-import React, { useEffect } from "react";
+import React, { useRef } from "react";
 import { Keyboard, X } from "@phosphor-icons/react";
+import { useDialogA11y } from "@/hooks/useDialogA11y";
+import { SHORTCUT_GROUPS } from "@/lib/shortcuts";
 import { useStudioStore } from "@/stores/useStudioStore";
-
-const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
-  {
-    title: "Navigation & Review",
-    items: [
-      ["Next / Previous Page", "PageDown / PageUp"],
-      ["Quick Page Flip (Anytime)", "Alt + ← / →"],
-      ["Quick Page Flip (No Box)", "← / →"],
-      ["Mark Reviewed & Next Page", "Ctrl + Enter"],
-      ["Edit Selected Bubble Text", "Enter"],
-      ["Step Next / Prev Bubble", "Tab / Shift + Tab"],
-      ["Exit Input / Deselect Box", "Esc"],
-      ["Find & Replace in Chapter", "Ctrl + H"],
-    ],
-  },
-  {
-    title: "View & Zoom",
-    items: [
-      ["Translated / Orig / Clean / Split", "1 / 2 / 3 / 4"],
-      ["Peek Original English", "Hold O or 0"],
-      ["Hide / Show Box Outlines", "H"],
-      ["Fit Page to Viewport", "F or Ctrl + 0"],
-      ["Zoom In / Out", "+ / - or Pinch"],
-      ["Pan Canvas", "Space + Drag"],
-    ],
-  },
-  {
-    title: "Tools, Cleanup & Actions",
-    items: [
-      ["Select / Add Box / Clean Up", "V / A / B"],
-      ["Re-Clean Selected Box", "R"],
-      ["Cleanup Brush Size", "[ / ]"],
-      ["Temporary Restore Brush", "Hold Alt"],
-      ["Selected Font Size ±2px", "Ctrl + ] / ["],
-      ["Nudge Selected Box", "Arrows / Shift+Arrows"],
-      ["Delete Box & Restore Art", "Delete"],
-      ["Translate Current Page", "Ctrl + T"],
-      ["Open Export Modal", "Ctrl + E"],
-      ["Undo / Redo", "Ctrl + Z / Ctrl + Y"],
-      ["Toggle This Cheat Sheet", "?"],
-    ],
-  },
-];
 
 export const ShortcutsOverlay: React.FC = () => {
   const shortcutsOpen = useStudioStore((s) => s.shortcutsOpen);
   const setShortcutsOpen = useStudioStore((s) => s.setShortcutsOpen);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!shortcutsOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || e.key === "?") {
-        e.preventDefault();
-        setShortcutsOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [shortcutsOpen, setShortcutsOpen]);
+  useDialogA11y(shortcutsOpen, dialogRef, () => setShortcutsOpen(false));
 
   if (!shortcutsOpen) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[var(--color-scrim)] backdrop-blur-xs flex items-center justify-center p-4"
       onClick={() => setShortcutsOpen(false)}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="shortcuts-overlay-title"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl max-h-[88vh] rounded-2xl border studio-card shadow-2xl flex flex-col overflow-hidden studio-enter"
+        className="w-full max-w-3xl max-h-[88vh] rounded-2xl border studio-card shadow-2xl flex flex-col overflow-hidden studio-enter outline-none"
       >
-        <div className="h-12 shrink-0 px-5 border-b border-[var(--color-border)] studio-panel flex items-center justify-between">
+        <div className="h-13 shrink-0 px-5 border-b border-[var(--color-border)] studio-panel flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Keyboard size={16} className="text-[var(--color-brand)]" aria-hidden="true" />
             <h2 id="shortcuts-overlay-title" className="text-sm font-heading font-bold">

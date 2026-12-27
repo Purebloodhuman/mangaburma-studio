@@ -83,6 +83,29 @@
   --color-brand: #f59e0b;
   --color-brand-soft: rgba(245, 158, 11, 0.14);
   --color-brand-text: #fcd34d;
+  --color-on-brand: #09090b;
+  --color-scrim: rgba(0, 0, 0, 0.72);
+  --color-success-text: #34d399;
+  --color-success-bg: rgba(16, 185, 129, 0.14);
+  --color-success-border: rgba(16, 185, 129, 0.42);
+  --color-info-text: #38bdf8;
+  --color-info-bg: rgba(14, 165, 233, 0.15);
+  --color-info-border: rgba(14, 165, 233, 0.45);
+  --color-danger-text: #f87171;
+  --color-danger-bg: rgba(239, 68, 68, 0.16);
+  --color-danger-border: rgba(239, 68, 68, 0.45);
+  --color-warning-text: #fcd34d;
+  --color-warning-bg: rgba(245, 158, 11, 0.14);
+  --color-warning-border: rgba(245, 158, 11, 0.40);
+  --color-toast-bg: #121215;
+  --color-toast-border: #3f3f46;
+  --color-toast-text: #fafafa;
+  --color-toast-success-bg: #052e16;
+  --color-toast-success-border: rgba(16, 185, 129, 0.50);
+  --color-toast-success-text: #d1fae5;
+  --color-toast-error-bg: #450a0a;
+  --color-toast-error-border: rgba(239, 68, 68, 0.55);
+  --color-toast-error-text: #fee2e2;
   --color-destructive: #ef4444;
   --color-ring: #ffffff;
   --canvas-dot: #222227;
@@ -115,7 +138,30 @@
   --color-on-accent: #ffffff;
   --color-brand: #d97706;
   --color-brand-soft: rgba(217, 119, 6, 0.12);
-  --color-brand-text: #b45309;
+  --color-brand-text: #92400e;
+  --color-on-brand: #09090b;
+  --color-scrim: rgba(15, 23, 42, 0.48);
+  --color-success-text: #047857;
+  --color-success-bg: rgba(5, 150, 105, 0.12);
+  --color-success-border: rgba(5, 150, 105, 0.36);
+  --color-info-text: #0369a1;
+  --color-info-bg: rgba(2, 132, 199, 0.12);
+  --color-info-border: rgba(2, 132, 199, 0.36);
+  --color-danger-text: #b91c1c;
+  --color-danger-bg: rgba(220, 38, 38, 0.10);
+  --color-danger-border: rgba(220, 38, 38, 0.35);
+  --color-warning-text: #92400e;
+  --color-warning-bg: rgba(217, 119, 6, 0.12);
+  --color-warning-border: rgba(217, 119, 6, 0.38);
+  --color-toast-bg: #ffffff;
+  --color-toast-border: #d4d4d8;
+  --color-toast-text: #09090b;
+  --color-toast-success-bg: #ecfdf5;
+  --color-toast-success-border: rgba(5, 150, 105, 0.50);
+  --color-toast-success-text: #065f46;
+  --color-toast-error-bg: #fef2f2;
+  --color-toast-error-border: rgba(220, 38, 38, 0.48);
+  --color-toast-error-text: #991b1b;
   --color-destructive: #dc2626;
   --color-ring: #18181b;
   --canvas-dot: #d4d4d8;
@@ -158,64 +204,74 @@ h4,
   outline-offset: 2px;
 }
 
-/* Semantic Studio Utility Classes */
-.studio-bg {
-  background-color: var(--color-background);
-  color: var(--color-foreground);
+[role="tab"]:focus-visible {
+  outline-offset: -2px;
 }
 
-.studio-panel {
-  background-color: var(--color-panel);
-  border-color: var(--color-border);
-  color: var(--color-foreground);
-}
+/* Semantic Studio Utility Classes (layered so Tailwind utilities always win) */
+@layer components {
+  .studio-bg {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+  }
 
-.studio-card {
-  background-color: var(--color-card);
-  border-color: var(--color-border);
-  color: var(--color-foreground);
-}
+  .studio-panel {
+    background-color: var(--color-panel);
+    border-color: var(--color-border);
+    color: var(--color-foreground);
+  }
 
-.studio-surface {
-  background-color: var(--color-primary);
-  border-color: var(--color-border);
-  color: var(--color-foreground);
-}
+  .studio-card {
+    background-color: var(--color-card);
+    border-color: var(--color-border);
+    color: var(--color-foreground);
+  }
 
-.studio-input {
-  background-color: var(--color-primary);
-  border: 1px solid var(--color-border);
-  color: var(--color-foreground);
-  transition: border-color 150ms ease, background-color 150ms ease;
-}
+  .studio-surface {
+    background-color: var(--color-primary);
+    border-color: var(--color-border);
+    color: var(--color-foreground);
+  }
 
-.studio-input:hover {
-  border-color: var(--color-border-strong);
-}
+  .studio-input {
+    background-color: var(--color-primary);
+    border: 1px solid var(--color-border);
+    color: var(--color-foreground);
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
 
-.studio-input::placeholder {
-  color: var(--color-muted-foreground);
-}
+  .studio-input:hover {
+    border-color: var(--color-border-strong);
+  }
 
-.studio-cta {
-  background-color: var(--color-accent);
-  color: var(--color-on-accent);
-  transition: opacity 150ms ease, background-color 150ms ease;
-}
+  .studio-input:focus-visible {
+    border-color: var(--color-brand);
+  }
 
-.studio-cta:hover:not(:disabled) {
-  opacity: 0.9;
-}
+  .studio-input::placeholder {
+    color: var(--color-muted-foreground);
+  }
 
-.studio-muted {
-  color: var(--color-muted-foreground);
-}
+  .studio-cta {
+    background-color: var(--color-accent);
+    color: var(--color-on-accent);
+    transition: opacity 150ms ease, background-color 150ms ease;
+  }
 
-/* Subtle dot-grid studio canvas backdrop */
-.studio-canvas-bg {
-  background-color: var(--color-background);
-  background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
-  background-size: 20px 20px;
+  .studio-cta:hover:not(:disabled) {
+    opacity: 0.9;
+  }
+
+  .studio-muted {
+    color: var(--color-muted-foreground);
+  }
+
+  /* Subtle dot-grid studio canvas backdrop */
+  .studio-canvas-bg {
+    background-color: var(--color-background);
+    background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
 }
 
 /* Gentle entrance animation (MASTER.md Motion 4/10) */

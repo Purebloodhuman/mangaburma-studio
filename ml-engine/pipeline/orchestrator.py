@@ -1437,12 +1437,36 @@ class PipelineOrchestrator:
             rg.ocrConfidence = region.ocrConfidence
             rg.needsVisionFallback = region.needsVisionFallback
 
+        vision_ok = False
         if use_vision_ocr:
             v_config = config.model_copy(update={"visionFallback": "always"})
-            ok = await self._maybe_vision_fallback(project, page, region, v_config)
-            if ok:
+            vision_ok = await self._maybe_vision_fallback(project, page, region, v_config)
+            if vision_ok:
                 project_store.update_project(project_id, _merge_region)
                 return region
+
+        # If the box has no English OCR yet (e.g. freshly drawn Add Box), or Vision OCR
+        # was requested on a CLI provider where cloud vision fallback is unavailable,
+        # run local RapidOCR directly on the cropped box before translating.
+        if not region.englishText.strip() or (use_vision_ocr and not vision_ok):
+            orig_path = project_store.resolve_asset_path(project.id, page.originalFile)
+            img_bgr = await asyncio.to_thread(cv2.imread, str(orig_path), cv2.IMREAD_COLOR)
+            if img_bgr is not None:
+                h, w = img_bgr.shape[:2]
+                x1 = max(0, int(round(region.box.x)))
+                y1 = max(0, int(round(region.box.y)))
+                x2 = min(w, int(round(region.box.x + region.box.w)))
+                y2 = min(h, int(round(region.box.y + region.box.h)))
+                if x2 > x1 and y2 > y1:
+                    crop = img_bgr[y1:y2, x1:x2]
+                    if abs(region.style.rotation or 0.0) > 45.0:
+                        ocr_res, _ = await asyncio.to_thread(self._ocr.recognize_rotated, crop)
+                    else:
+                        ocr_res = await asyncio.to_thread(self._ocr.recognize, crop)
+                    if ocr_res.text.strip():
+                        region.englishText = ocr_res.text
+                        region.ocrConfidence = ocr_res.confidence
+                        region.needsVisionFallback = ocr_res.confidence < 0.72
 
         if not region.englishText.strip():
             raise ValueError("Region has no English text to translate.")

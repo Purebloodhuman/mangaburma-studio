@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BookBookmark,
   CheckCircle,
@@ -10,8 +10,10 @@ import {
   Lightning,
   PaperPlaneTilt,
   Rows,
+  WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { useDialogA11y } from "@/hooks/useDialogA11y";
 import {
   EXPORT_PREFS_KEY,
   exportProjectHeadless,
@@ -97,7 +99,23 @@ export const ExportModal: React.FC = () => {
 
   const [exporting, setExporting] = useState(false);
   const [progressText, setProgressText] = useState("");
+  const [exportProgressPct, setExportProgressPct] = useState(0);
   const [result, setResult] = useState<ExportResult | null>(null);
+  const [stripWidthDraft, setStripWidthDraft] = useState(String(initial.stripCustomWidth));
+  const [stripGapDraft, setStripGapDraft] = useState(String(initial.stripGapPx));
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogA11y(exportOpen && Boolean(project), dialogRef, () => {
+    if (!exporting) setExportOpen(false);
+  });
+
+  const allPages = project?.pages ?? [];
+  const excludedCount = allPages.filter((p) => p.excluded).length;
+  const activePages = allPages.filter((p) => !p.excluded);
+  const translatedActiveCount = activePages.filter((p) =>
+    p.regions.some((r) => !r.deleted && r.burmeseText.trim())
+  ).length;
+  const untranslatedActiveCount = activePages.length - translatedActiveCount;
 
   useEffect(() => {
     try {
@@ -151,15 +169,6 @@ export const ExportModal: React.FC = () => {
     if (cfg.includeComicInfo !== undefined) setIncludeComicInfo(cfg.includeComicInfo);
     if (cfg.stripAutoSliceHeight !== undefined) setStripAutoSliceHeight(cfg.stripAutoSliceHeight);
   };
-
-  useEffect(() => {
-    if (!exportOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !exporting) setExportOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [exportOpen, exporting, setExportOpen]);
 
   if (!exportOpen || !project) return null;
 
@@ -223,6 +232,7 @@ export const ExportModal: React.FC = () => {
   const handleRunExport = async () => {
     if (!project.pages.length) return;
     setExporting(true);
+    setExportProgressPct(0);
     setResult(null);
 
     try {
@@ -239,8 +249,17 @@ export const ExportModal: React.FC = () => {
         stripGapPx,
         stripAutoSliceHeight,
         imageCacheBust,
-        onProgress: setProgressText,
+        onProgress: (text) => {
+          setProgressText(text);
+          const m = text.match(/(\d+)\s*\/\s*(\d+)/);
+          if (m) {
+            const cur = Number(m[1]);
+            const tot = Number(m[2]);
+            if (tot > 0) setExportProgressPct(Math.min(100, Math.round((cur / tot) * 100)));
+          }
+        },
       });
+      setExportProgressPct(100);
       setResult(res);
       showToast(`Exported ${res.pageCount} page(s) successfully!`, "success");
     } catch (err) {
@@ -253,15 +272,17 @@ export const ExportModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[var(--color-scrim)] backdrop-blur-xs flex items-center justify-center p-4"
       onClick={() => !exporting && setExportOpen(false)}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="export-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl max-h-[90vh] rounded-2xl border studio-card shadow-2xl flex flex-col overflow-hidden studio-enter"
+        className="w-full max-w-3xl max-h-[90vh] rounded-2xl border studio-card shadow-2xl flex flex-col overflow-hidden studio-enter outline-none"
       >
         <div className="h-13 shrink-0 px-5 border-b border-[var(--color-border)] studio-panel flex items-center justify-between">
           <div>
@@ -269,7 +290,8 @@ export const ExportModal: React.FC = () => {
               Export Translated Manga
             </h2>
             <p className="text-[11px] studio-muted">
-              {project.name} • {project.pages.length} page{project.pages.length === 1 ? "" : "s"}
+              {project.name} • {translatedActiveCount}/{activePages.length} translated
+              {excludedCount > 0 ? ` (${excludedCount} skipped)` : ""}
             </p>
           </div>
           <button
@@ -284,6 +306,18 @@ export const ExportModal: React.FC = () => {
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs [scroll-padding-bottom:24px]">
+          {untranslatedActiveCount > 0 && (
+            <div className="rounded-lg border border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] px-3.5 py-2 flex items-start gap-2 text-[11px] text-[var(--color-warning-text)]">
+              <WarningCircle size={15} weight="fill" className="shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong>
+                  {untranslatedActiveCount} active page{untranslatedActiveCount === 1 ? "" : "s"}
+                </strong>{" "}
+                have no Burmese translation yet — they will export with original English artwork.
+              </span>
+            </div>
+          )}
+
           {/* 1-Click Quick Export Presets */}
           <div>
             <div className="flex items-center gap-1.5 text-[11px] font-heading font-bold studio-muted uppercase tracking-wider mb-2">
@@ -376,9 +410,9 @@ export const ExportModal: React.FC = () => {
 
           {/* Format Grid */}
           <div>
-            <label className="text-[11px] font-heading font-bold studio-muted uppercase tracking-wider block mb-2">
+            <div className="text-[11px] font-heading font-bold studio-muted uppercase tracking-wider mb-2">
               Export Format
-            </label>
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               {FORMAT_OPTIONS.map((opt) => {
                 const Icon = opt.icon;
@@ -402,6 +436,7 @@ export const ExportModal: React.FC = () => {
                       <Icon
                         size={16}
                         className={active ? "text-[var(--color-brand)]" : "studio-muted"}
+                        aria-hidden="true"
                       />
                       <span>{opt.title}</span>
                     </div>
@@ -445,6 +480,7 @@ export const ExportModal: React.FC = () => {
                     <div className="flex items-center gap-1.5 flex-1">
                       <input
                         type="range"
+                        aria-label="Image export quality percentage"
                         min={60}
                         max={100}
                         value={quality}
@@ -452,7 +488,7 @@ export const ExportModal: React.FC = () => {
                           setActivePreset(null);
                           setQuality(Number(e.target.value));
                         }}
-                        className="flex-1 accent-amber-500"
+                        className="flex-1 accent-[var(--color-brand)]"
                       />
                       <span className="font-mono text-[11px] w-8">{quality}%</span>
                     </div>
@@ -486,6 +522,7 @@ export const ExportModal: React.FC = () => {
               <div className="flex gap-2">
                 <input
                   type="text"
+                  aria-label="Destination folder path"
                   value={outputDir}
                   onChange={(e) => setOutputDir(e.target.value)}
                   placeholder={health?.exportsDir || "Default exports folder"}
@@ -510,7 +547,7 @@ export const ExportModal: React.FC = () => {
                   type="checkbox"
                   checked={includeComicInfo}
                   onChange={(e) => setIncludeComicInfo(e.target.checked)}
-                  className="accent-amber-500"
+                  className="accent-[var(--color-brand)]"
                 />
                 <span>
                   Include <code>ComicInfo.xml</code> (Language: Burmese `my`, Reading Direction:{" "}
@@ -539,8 +576,17 @@ export const ExportModal: React.FC = () => {
                       type="number"
                       min={320}
                       max={4000}
-                      value={stripCustomWidth}
-                      onChange={(e) => setStripCustomWidth(Number(e.target.value))}
+                      value={stripWidthDraft}
+                      onChange={(e) => setStripWidthDraft(e.target.value)}
+                      onBlur={() => {
+                        const parsed = Number(stripWidthDraft.trim());
+                        const clamped =
+                          stripWidthDraft.trim() && Number.isFinite(parsed)
+                            ? Math.max(320, Math.min(4000, Math.round(parsed)))
+                            : 1000;
+                        setStripCustomWidth(clamped);
+                        setStripWidthDraft(String(clamped));
+                      }}
                       className="w-full h-7 mt-1 px-2 rounded studio-input"
                     />
                   )}
@@ -552,8 +598,17 @@ export const ExportModal: React.FC = () => {
                     type="number"
                     min={0}
                     max={120}
-                    value={stripGapPx}
-                    onChange={(e) => setStripGapPx(Number(e.target.value))}
+                    value={stripGapDraft}
+                    onChange={(e) => setStripGapDraft(e.target.value)}
+                    onBlur={() => {
+                      const parsed = Number(stripGapDraft.trim());
+                      const clamped =
+                        stripGapDraft.trim() && Number.isFinite(parsed)
+                          ? Math.max(0, Math.min(120, Math.round(parsed)))
+                          : 0;
+                      setStripGapPx(clamped);
+                      setStripGapDraft(String(clamped));
+                    }}
                     className="w-full h-8 px-2 rounded-lg studio-input"
                   />
                 </label>
@@ -576,55 +631,72 @@ export const ExportModal: React.FC = () => {
             )}
           </div>
 
-          {/* Export Result Banner */}
-          {result && (
-            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 flex items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 min-w-0">
-                <CheckCircle
-                  size={18}
-                  weight="fill"
-                  className="text-emerald-500 shrink-0 mt-0.5"
-                  aria-hidden="true"
-                />
-                <div className="min-w-0">
-                  <div className="font-heading font-semibold text-emerald-500">
-                    Export Complete ({result.pageCount} pages •{" "}
-                    {(result.totalBytes / 1048576).toFixed(2)} MB)
-                  </div>
-                  <div className="text-[11px] font-mono studio-muted truncate mt-0.5">
-                    {result.outputPath}
-                  </div>
-                </div>
-              </div>
-
-              {isTauriRuntime() && (
-                <button
-                  type="button"
-                  onClick={() => void revealPath(result.outputPath)}
-                  className="shrink-0 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-500 font-semibold cursor-pointer whitespace-nowrap"
-                >
-                  Open Folder
-                </button>
-              )}
-            </div>
-          )}
         </div>
 
+        {/* Pinned Export Result Banner (always visible without scrolling!) */}
+        {result && (
+          <div className="shrink-0 border-t border-[var(--color-success-border)] bg-[var(--color-success-bg)] px-5 py-3 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <CheckCircle
+                size={18}
+                weight="fill"
+                className="text-[var(--color-success-text)] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div className="font-heading font-semibold text-[var(--color-success-text)]">
+                  Export Complete ({result.pageCount} pages •{" "}
+                  {(result.totalBytes / 1048576).toFixed(2)} MB)
+                </div>
+                <div
+                  className="text-[11px] font-mono studio-muted truncate mt-0.5"
+                  title={result.outputPath}
+                >
+                  {result.outputPath}
+                </div>
+              </div>
+            </div>
+
+            {isTauriRuntime() && (
+              <button
+                type="button"
+                onClick={() => void revealPath(result.outputPath)}
+                className="shrink-0 px-3 py-1.5 rounded-lg border border-[var(--color-success-border)] bg-[var(--color-success-bg)] hover:opacity-90 text-[var(--color-success-text)] font-semibold cursor-pointer whitespace-nowrap transition-opacity"
+              >
+                Open Folder
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Footer */}
-        <div className="h-14 shrink-0 px-5 border-t border-[var(--color-border)] studio-panel flex items-center justify-between gap-3">
+        <div className="relative h-14 shrink-0 px-5 border-t border-[var(--color-border)] studio-panel flex items-center justify-between gap-3">
+          {exporting && (
+            <div className="absolute top-0 left-0 right-0 h-1 bg-[var(--color-primary)] overflow-hidden">
+              <div
+                style={{ width: `${Math.max(8, exportProgressPct)}%` }}
+                className="h-full bg-[var(--color-brand)] transition-all duration-200 motion-reduce:transition-none"
+              />
+            </div>
+          )}
           <button
             type="button"
             disabled={exporting || !activePage}
             onClick={() => void handleDownloadCurrentPage()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border studio-surface hover:border-[var(--color-border-strong)] text-xs disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border studio-surface hover:border-[var(--color-border-strong)] text-xs disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
           >
             <DownloadSimple size={14} aria-hidden="true" />
             <span>Download Current Page Only</span>
           </button>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             {progressText && (
-              <span className="text-xs text-[var(--color-brand-text)]">{progressText}</span>
+              <span
+                title={progressText}
+                className="text-xs text-[var(--color-brand-text)] truncate max-w-[220px]"
+              >
+                {progressText}
+              </span>
             )}
             <button
               type="button"

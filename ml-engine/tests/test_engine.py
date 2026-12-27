@@ -901,3 +901,61 @@ async def test_zero_reencode_import_and_parallel_cli_and_ram_brush_cache(tmp_pat
     assert (proj.id, p1.id) in orch._pixel_cache
     orch.undo_manual_cleanup(proj.id, p1.id)
     assert (proj.id, p1.id) not in orch._pixel_cache
+
+
+@pytest.mark.asyncio
+async def test_retranslate_empty_manual_box_runs_local_ocr_for_cli(tmp_path: Path, monkeypatch):
+    from unittest.mock import AsyncMock, patch
+    from core import projects as projects_mod
+    from core.interfaces import OCRResult, TranslatedItem
+    from core.schemas import TextRegion, TranslatorConfig
+    from pipeline import orchestrator as orch_mod
+
+    temp_store = ProjectStore(tmp_path / "projects_manual_ocr")
+    monkeypatch.setattr(projects_mod, "project_store", temp_store)
+    monkeypatch.setattr(orch_mod, "project_store", temp_store)
+
+    proj = temp_store.create_project("Manual OCR Fallback Test", "rtl")
+    img = np.full((240, 240, 3), 255, dtype=np.uint8)
+    cv2.putText(img, "IT...", (60, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    proj = temp_store.add_image_bytes(proj.id, [("01.png", buf.tobytes())])
+    page = proj.pages[0]
+
+    region = TextRegion(
+        id=f"{page.id}_r1",
+        order=1,
+        box=BoundingBox(x=40, y=70, w=140, h=80),
+        englishText="",
+        burmeseText="",
+        ocrConfidence=1.0,
+        regionType="manual",
+    )
+    page.regions.append(region)
+    temp_store.save_project(proj)
+
+    orch = orch_mod.PipelineOrchestrator()
+
+    fake_translator = type("FakeCliTranslator", (), {})()
+    fake_translator.translate_batch = AsyncMock(
+        return_value=([TranslatedItem(id=region.id, burmese="ဒါက...")], "")
+    )
+
+    with (
+        patch.object(orch._ocr, "recognize", return_value=OCRResult(text="IT...", confidence=0.95)),
+        patch.object(orch_mod, "get_translator", return_value=fake_translator),
+    ):
+        updated = await orch.retranslate_region(
+            project_id=proj.id,
+            page_id=page.id,
+            region_id=region.id,
+            config=TranslatorConfig(provider="cli_agy", model="gemini-4-hydrogen-low"),
+            use_vision_ocr=True,
+        )
+
+    assert updated.englishText == "IT..."
+    assert updated.ocrConfidence == 0.95
+    assert updated.burmeseText == "ဒါက..."
+    assert fake_translator.translate_batch.await_count == 1
+

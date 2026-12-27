@@ -130,7 +130,7 @@ export const TopToolbar: React.FC = () => {
           <ArrowLeft size={16} aria-hidden="true" />
         </button>
 
-        <div className="min-w-0 max-w-[165px]">
+        <div className="min-w-0 max-w-[110px] xl:max-w-[165px]">
           <div className="text-xs font-heading font-bold truncate">{projectName}</div>
           <div className="text-[10px] studio-muted whitespace-nowrap">
             {pageCount} page{pageCount === 1 ? "" : "s"}
@@ -151,10 +151,12 @@ export const TopToolbar: React.FC = () => {
         <button
           type="button"
           onClick={() => void handleAddPages()}
-          className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border studio-surface hover:border-[var(--color-border-strong)] text-xs cursor-pointer transition-colors whitespace-nowrap shrink-0"
+          title="Add pages to chapter"
+          aria-label="Add pages"
+          className="inline-flex items-center gap-1 h-8 px-2 xl:px-2.5 rounded-md border studio-surface hover:border-[var(--color-border-strong)] text-xs cursor-pointer transition-colors whitespace-nowrap shrink-0"
         >
           <Plus size={13} className="shrink-0" aria-hidden="true" />
-          <span>Pages</span>
+          <span className="hidden xl:inline">Pages</span>
         </button>
 
         <button
@@ -172,8 +174,8 @@ export const TopToolbar: React.FC = () => {
           type="button"
           disabled={!canUndo}
           onClick={undo}
-          title="Undo (Ctrl+Z)"
-          aria-label="Undo"
+          title="Undo text/box edit (Ctrl+Z — Clean Up tool [B] has its own brush undo)"
+          aria-label="Undo text or box edit"
           className="p-1.5 rounded-md studio-muted hover:text-[var(--color-foreground)] hover:bg-[var(--color-secondary)] disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors shrink-0"
         >
           <ArrowCounterClockwise size={15} aria-hidden="true" />
@@ -182,8 +184,8 @@ export const TopToolbar: React.FC = () => {
           type="button"
           disabled={!canRedo}
           onClick={redo}
-          title="Redo (Ctrl+Y)"
-          aria-label="Redo"
+          title="Redo text/box edit (Ctrl+Y)"
+          aria-label="Redo text or box edit"
           className="p-1.5 rounded-md studio-muted hover:text-[var(--color-foreground)] hover:bg-[var(--color-secondary)] disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors shrink-0"
         >
           <ArrowClockwise size={15} aria-hidden="true" />
@@ -197,7 +199,7 @@ export const TopToolbar: React.FC = () => {
             aria-label="Translation provider"
             value={prefs.provider}
             onChange={(e) => setProvider(e.target.value as ProviderId)}
-            className="h-7 px-2 rounded studio-input text-xs cursor-pointer max-w-[148px]"
+            className="h-7 px-2 rounded studio-input text-xs cursor-pointer w-[104px] lg:w-[128px] xl:w-[148px] min-w-0"
           >
             <optgroup label="Cloud APIs (BYOK)">
               {providers
@@ -229,7 +231,7 @@ export const TopToolbar: React.FC = () => {
               value={currentModel}
               onChange={(e) => setModelForProvider(prefs.provider, e.target.value)}
               placeholder={activeProviderMeta?.defaultModel || "CLI default model"}
-              className="h-7 px-2 rounded studio-input text-xs w-[132px] xl:w-[152px]"
+              className="h-7 px-2 rounded studio-input text-xs w-[88px] lg:w-[118px] xl:w-[152px] min-w-0"
             />
             <datalist id="toolbar-model-options">
               {modelOptions.map((m) => (
@@ -247,7 +249,7 @@ export const TopToolbar: React.FC = () => {
                 setEffortForProvider(prefs.provider, e.target.value as ReasoningEffort)
               }
               title="Reasoning Speed / Effort"
-              className="h-7 px-1.5 rounded studio-input text-xs cursor-pointer"
+              className="h-7 px-1.5 rounded studio-input text-xs cursor-pointer max-w-[82px] xl:max-w-none"
             >
               {allowedEfforts.map((lvl) => (
                 <option key={lvl} value={lvl}>
@@ -262,7 +264,7 @@ export const TopToolbar: React.FC = () => {
           <button
             type="button"
             onClick={() => void cancelTranslation()}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-red-500/20 border border-red-500/40 text-red-400 hover:bg-red-500/30 text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[var(--color-danger-bg)] border border-[var(--color-danger-border)] text-[var(--color-danger-text)] hover:opacity-90 text-xs font-semibold cursor-pointer transition-opacity whitespace-nowrap shrink-0"
           >
             <StopCircle size={15} weight="fill" aria-hidden="true" />
             <span>
@@ -275,7 +277,7 @@ export const TopToolbar: React.FC = () => {
               type="button"
               disabled={!activePageId}
               onClick={() => activePageId && void startTranslation([activePageId])}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 xl:px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap shrink-0"
             >
               <Translate size={15} weight="bold" aria-hidden="true" />
               <span>Translate</span>
@@ -316,7 +318,7 @@ export const TopToolbar: React.FC = () => {
               onClick={() => void cancelBatchQueue()}
               aria-label="Stop batch queue"
               title="Stop Batch Queue"
-              className="hover:text-red-400 cursor-pointer ml-0.5"
+              className="hover:text-[var(--color-danger-text)] cursor-pointer ml-0.5"
             >
               <StopCircle size={13} weight="fill" aria-hidden="true" />
             </button>

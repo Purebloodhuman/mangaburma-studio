@@ -1,5 +1,8 @@
 import React, { useRef, useState } from "react";
 import {
+  ArrowCounterClockwise,
+  CaretDown,
+  CaretUp,
   CheckCircle,
   FileArchive,
   FolderOpen,
@@ -11,6 +14,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { loadSavedExportPrefs } from "@/lib/export/exportProject";
 import { engineApi } from "@/services/api";
 import {
   isTauriRuntime,
@@ -36,15 +40,18 @@ const STATUS_META: Record<
   },
   exporting: {
     label: "Exporting",
-    badgeClass: "border-sky-500/50 bg-sky-500/15 text-sky-400",
+    badgeClass:
+      "border-[var(--color-info-border)] bg-[var(--color-info-bg)] text-[var(--color-info-text)]",
   },
   done: {
     label: "Done",
-    badgeClass: "border-emerald-500/50 bg-emerald-500/15 text-emerald-400",
+    badgeClass:
+      "border-[var(--color-success-border)] bg-[var(--color-success-bg)] text-[var(--color-success-text)]",
   },
   error: {
     label: "Error",
-    badgeClass: "border-red-500/50 bg-red-500/15 text-red-400",
+    badgeClass:
+      "border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger-text)]",
   },
   cancelled: {
     label: "Cancelled",
@@ -54,11 +61,15 @@ const STATUS_META: Record<
 
 export const BatchQueuePanel: React.FC = () => {
   const batchQueue = useStudioStore((s) => s.batchQueue);
+  const health = useStudioStore((s) => s.health);
   const providers = useStudioStore((s) => s.providers);
   const prefs = useStudioStore((s) => s.prefs);
   const enqueueChapters = useStudioStore((s) => s.enqueueChapters);
   const removeFromBatchQueue = useStudioStore((s) => s.removeFromBatchQueue);
   const clearCompletedBatchQueue = useStudioStore((s) => s.clearCompletedBatchQueue);
+  const clearBatchQueue = useStudioStore((s) => s.clearBatchQueue);
+  const moveBatchQueueItem = useStudioStore((s) => s.moveBatchQueueItem);
+  const retryFailedBatchQueue = useStudioStore((s) => s.retryFailedBatchQueue);
   const setBatchQueueOptions = useStudioStore((s) => s.setBatchQueueOptions);
   const startBatchQueue = useStudioStore((s) => s.startBatchQueue);
   const cancelBatchQueue = useStudioStore((s) => s.cancelBatchQueue);
@@ -68,6 +79,8 @@ export const BatchQueuePanel: React.FC = () => {
   const showToast = useStudioStore((s) => s.showToast);
 
   const [importingBatch, setImportingBatch] = useState(false);
+  const [expandedWhenEmpty, setExpandedWhenEmpty] = useState(false);
+  const [dragOverQueue, setDragOverQueue] = useState(false);
   const archiveInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeProv = providers.find((p) => p.id === prefs.provider);
@@ -75,9 +88,29 @@ export const BatchQueuePanel: React.FC = () => {
   const workers = prefs.parallelPages ?? 1;
 
   const doneCount = batchQueue.items.filter((i) => i.status === "done").length;
+  const errorCount = batchQueue.items.filter(
+    (i) => i.status === "error" || i.status === "cancelled"
+  ).length;
   const runnableCount = batchQueue.items.filter(
     (i) => i.status === "queued" || i.status === "error" || i.status === "cancelled"
   ).length;
+  const activeItem = batchQueue.items.find(
+    (i) => i.status === "translating" || i.status === "exporting"
+  );
+  const overallPct =
+    batchQueue.items.length > 0
+      ? Math.round(
+          ((doneCount +
+            (activeItem && activeItem.totalPages > 0
+              ? activeItem.completedPages / activeItem.totalPages
+              : 0)) /
+            batchQueue.items.length) *
+            100
+        )
+      : 0;
+  const showBody =
+    batchQueue.items.length > 0 || importingBatch || expandedWhenEmpty || dragOverQueue;
+  const savedExportPrefs = loadSavedExportPrefs();
 
   const liveSummary = batchQueue.running
     ? `Processing queue: ${doneCount} of ${batchQueue.items.length} chapters done`
@@ -208,7 +241,32 @@ export const BatchQueuePanel: React.FC = () => {
   return (
     <section
       id="batch-queue-panel"
-      className="rounded-xl border studio-card p-4 space-y-3"
+      onDragOver={(e) => {
+        if (batchQueue.running || importingBatch) return;
+        e.preventDefault();
+        setDragOverQueue(true);
+      }}
+      onDragLeave={() => setDragOverQueue(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOverQueue(false);
+        if (batchQueue.running || importingBatch) return;
+        const archives = Array.from(e.dataTransfer.files || []).filter((f) =>
+          /\.(zip|cbz)$/i.test(f.name)
+        );
+        if (archives.length > 0) {
+          void importArchiveFiles(archives);
+        } else if (e.dataTransfer.files?.length) {
+          showToast("Drop ZIP or CBZ chapter archives onto the batch queue.", "info");
+        }
+      }}
+      className={`rounded-xl border transition-colors ${
+        showBody ? "p-4 space-y-3" : "px-4 py-2.5"
+      } ${
+        dragOverQueue
+          ? "border-[var(--color-brand)] bg-[var(--color-brand-soft)]/50"
+          : "studio-card"
+      }`}
       aria-labelledby="batch-queue-heading"
     >
       <input
@@ -246,9 +304,11 @@ export const BatchQueuePanel: React.FC = () => {
               {liveSummary}
             </span>
           </div>
-          <p className="text-[11px] studio-muted mt-0.5">
-            Queue multiple chapter folders or ZIP/CBZ archives to translate sequentially (and optionally auto-export each chapter).
-          </p>
+          {showBody && (
+            <p className="text-[11px] studio-muted mt-0.5">
+              Queue multiple chapter folders or drop ZIP/CBZ archives here to translate sequentially (and optionally auto-export each chapter).
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -272,6 +332,16 @@ export const BatchQueuePanel: React.FC = () => {
             <FileArchive size={14} aria-hidden="true" />
             <span>Add ZIP/CBZ</span>
           </button>
+          {!batchQueue.running && errorCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void retryFailedBatchQueue()}
+              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] text-[var(--color-warning-text)] hover:opacity-90 text-xs font-semibold cursor-pointer whitespace-nowrap transition-opacity"
+            >
+              <ArrowCounterClockwise size={13} aria-hidden="true" />
+              <span>Retry Failed ({errorCount})</span>
+            </button>
+          )}
           {doneCount > 0 && (
             <button
               type="button"
@@ -282,11 +352,20 @@ export const BatchQueuePanel: React.FC = () => {
               <span>Clear Done</span>
             </button>
           )}
+          {!batchQueue.running && batchQueue.items.length > 0 && (
+            <button
+              type="button"
+              onClick={clearBatchQueue}
+              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md border studio-surface hover:border-[var(--color-danger-border)] text-xs studio-muted hover:text-[var(--color-danger-text)] cursor-pointer whitespace-nowrap transition-colors"
+            >
+              <span>Clear All</span>
+            </button>
+          )}
           {batchQueue.running ? (
             <button
               type="button"
               onClick={() => void cancelBatchQueue()}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-red-500/50 bg-red-500/15 text-red-400 hover:bg-red-500/25 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger-text)] hover:opacity-90 text-xs font-semibold cursor-pointer whitespace-nowrap transition-opacity"
             >
               <StopCircle size={15} weight="fill" aria-hidden="true" />
               <span>Stop Queue</span>
@@ -302,11 +381,38 @@ export const BatchQueuePanel: React.FC = () => {
               <span>Start Queue ({runnableCount})</span>
             </button>
           )}
+          {batchQueue.items.length === 0 && !importingBatch && (
+            <button
+              type="button"
+              onClick={() => setExpandedWhenEmpty((v) => !v)}
+              aria-label={expandedWhenEmpty ? "Collapse batch queue options" : "Expand batch queue options"}
+              title={expandedWhenEmpty ? "Collapse options" : "Expand queue options"}
+              className="p-1.5 rounded-md border studio-surface studio-muted hover:text-[var(--color-foreground)] cursor-pointer transition-colors"
+            >
+              {expandedWhenEmpty ? (
+                <CaretUp size={13} weight="bold" aria-hidden="true" />
+              ) : (
+                <CaretDown size={13} weight="bold" aria-hidden="true" />
+              )}
+            </button>
+          )}
         </div>
       </div>
 
+      {/* Overall queue progress bar while running */}
+      {batchQueue.running && batchQueue.items.length > 0 && (
+        <div className="h-1.5 w-full rounded-full bg-[var(--color-primary)] overflow-hidden">
+          <div
+            style={{ width: `${overallPct}%` }}
+            className="h-full bg-[var(--color-brand)] transition-all duration-300 motion-reduce:transition-none"
+          />
+        </div>
+      )}
+
       {/* Options bar */}
-      <div className="rounded-lg border studio-surface px-3 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
+      {showBody && (
+      <div className="rounded-lg border studio-surface px-3 py-2 space-y-1.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-4">
           <label className="inline-flex items-center gap-2">
             <span className="studio-muted whitespace-nowrap">Skip Cover Pages</span>
@@ -366,7 +472,23 @@ export const BatchQueuePanel: React.FC = () => {
           · <span className="font-mono">{activeModel || "default"}</span> ·{" "}
           <span className="font-mono">{workers}×</span>
         </button>
+        </div>
+
+        {batchQueue.autoExport && (
+          <div className="text-[11px] studio-muted pt-1 border-t border-[var(--color-border)] truncate">
+            Auto-export:{" "}
+            <span className="font-semibold text-[var(--color-foreground)]">
+              {batchQueue.exportFormat.replace("_", " ").toUpperCase()}
+            </span>{" "}
+            · {savedExportPrefs.maxWidth > 0 ? `${savedExportPrefs.maxWidth}px` : "Native"}{" "}
+            {savedExportPrefs.imageFormat.toUpperCase()} →{" "}
+            <span className="font-mono">
+              {savedExportPrefs.outputDir || health?.exportsDir || "Default exports folder"}
+            </span>
+          </div>
+        )}
       </div>
+      )}
 
       {/* Queue list */}
       {importingBatch && (
@@ -433,20 +555,50 @@ export const BatchQueuePanel: React.FC = () => {
                         type="button"
                         onClick={() => void revealPath(item.exportPath!)}
                         title={item.exportPath}
-                        className="text-[11px] px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 cursor-pointer whitespace-nowrap transition-colors"
+                        className="text-[11px] px-2 py-0.5 rounded border border-[var(--color-success-border)] bg-[var(--color-success-bg)] text-[var(--color-success-text)] hover:opacity-90 cursor-pointer whitespace-nowrap transition-opacity"
                       >
                         Reveal
                       </button>
                     )}
                     {!isActive && (
-                      <button
-                        type="button"
-                        aria-label={`Remove ${item.name} from queue`}
-                        onClick={() => removeFromBatchQueue(item.projectId)}
-                        className="p-1 rounded studio-muted hover:text-red-400 cursor-pointer transition-colors"
-                      >
-                        <X size={13} aria-hidden="true" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={
+                            idx === 0 ||
+                            batchQueue.items[idx - 1]?.status === "translating" ||
+                            batchQueue.items[idx - 1]?.status === "exporting"
+                          }
+                          aria-label={`Move ${item.name} up in queue`}
+                          title="Move up"
+                          onClick={() => moveBatchQueueItem(item.projectId, -1)}
+                          className="p-1 rounded studio-muted hover:text-[var(--color-foreground)] disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors"
+                        >
+                          <CaretUp size={12} weight="bold" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            idx === batchQueue.items.length - 1 ||
+                            batchQueue.items[idx + 1]?.status === "translating" ||
+                            batchQueue.items[idx + 1]?.status === "exporting"
+                          }
+                          aria-label={`Move ${item.name} down in queue`}
+                          title="Move down"
+                          onClick={() => moveBatchQueueItem(item.projectId, 1)}
+                          className="p-1 rounded studio-muted hover:text-[var(--color-foreground)] disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors"
+                        >
+                          <CaretDown size={12} weight="bold" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${item.name} from queue`}
+                          onClick={() => removeFromBatchQueue(item.projectId)}
+                          className="p-1 rounded studio-muted hover:text-[var(--color-danger-text)] cursor-pointer transition-colors"
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>

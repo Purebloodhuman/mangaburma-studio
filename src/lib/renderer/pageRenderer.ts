@@ -6,6 +6,8 @@ export interface FittedTextLayout {
   lines: string[];
   lineHeightPx: number;
   totalHeight: number;
+  firstAscent: number;
+  lastDescent: number;
 }
 
 export function buildCanvasFont(style: TextStyle, fontSize: number): string {
@@ -50,7 +52,7 @@ export function layoutRegionText(
 
   const innerW = Math.max(24, Math.round(box.w - padX * 2));
   const innerH = Math.max(20, Math.round(box.h - padY * 2));
-  const lineRatio = Math.max(1.2, Math.min(2.0, style.lineHeight || 1.42));
+  const lineRatio = Math.max(1.2, Math.min(2.0, style.lineHeight || 1.5));
 
   // Keep auto-fit font sizes visually proportional to page width AND gently harmonized
   // with neighboring bubbles without starving spacious or dramatic speech bubbles.
@@ -79,7 +81,7 @@ export function layoutRegionText(
   const useOvalWrap =
     regionType === "bubble" && style.align === "center" && Math.abs(style.rotation || 0) <= 45;
 
-  const cacheKey = `${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|${lineRatio.toFixed(2)}`;
+  const cacheKey = `${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|${lineRatio.toFixed(2)}|S${(style.strokeWidth || 0).toFixed(1)}`;
   const cached = layoutCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -89,11 +91,50 @@ export function layoutRegionText(
     ctx.font = buildCanvasFont(style, size);
     const wrapFn = useOvalWrap ? wrapBurmeseTextOval : wrapBurmeseTextBalanced;
     const lines = wrapFn(text, innerW, (s) => ctx.measureText(s).width);
-    const effectiveLineRatio =
-      style.autoFit && lines.length >= 3 ? Math.min(lineRatio, 1.38) : lineRatio;
-    const lineHeightPx = size * effectiveLineRatio;
-    const totalHeight = lines.length * lineHeightPx;
-    return { fontSize: size, lines, lineHeightPx, totalHeight };
+
+    const prevBaseline = ctx.textBaseline;
+    ctx.textBaseline = "middle";
+    const ascents: number[] = [];
+    const descents: number[] = [];
+    try {
+      for (const line of lines) {
+        const m = ctx.measureText(line || "က");
+        const asc =
+          Number.isFinite(m.actualBoundingBoxAscent) && m.actualBoundingBoxAscent > 0
+            ? m.actualBoundingBoxAscent
+            : size * 0.78;
+        const desc =
+          Number.isFinite(m.actualBoundingBoxDescent) && m.actualBoundingBoxDescent > 0
+            ? m.actualBoundingBoxDescent
+            : size * 0.45;
+        ascents.push(asc);
+        descents.push(desc);
+      }
+    } finally {
+      ctx.textBaseline = prevBaseline;
+    }
+
+    let maxPairSpan = 0;
+    for (let i = 0; i < lines.length - 1; i++) {
+      maxPairSpan = Math.max(maxPairSpan, descents[i] + ascents[i + 1]);
+    }
+
+    const strokePad = style.strokeWidth > 0 ? Math.min(size * 0.12, style.strokeWidth * 0.8) : 0;
+    const minGapPx = Math.max(2, size * 0.14) + strokePad;
+    const minSafeLineHeight = lines.length > 1 ? maxPairSpan + minGapPx : size * lineRatio;
+
+    const lineHeightPx =
+      style.autoFit || lineRatio >= 1.3
+        ? Math.max(size * lineRatio, minSafeLineHeight)
+        : size * lineRatio;
+
+    const firstAscent = ascents[0] ?? size * 0.78;
+    const lastDescent = descents[descents.length - 1] ?? size * 0.45;
+    const inkHeight =
+      lines.length > 0 ? (lines.length - 1) * lineHeightPx + firstAscent + lastDescent : 0;
+    const totalHeight = Math.max(lines.length * lineHeightPx, inkHeight);
+
+    return { fontSize: size, lines, lineHeightPx, totalHeight, firstAscent, lastDescent };
   };
 
   let best: FittedTextLayout;
@@ -253,8 +294,8 @@ export function drawTextRegion(
   ctx.textBaseline = "middle";
   ctx.textAlign = style.align;
 
-  // Clip gently inside box + tiny margin so extreme manual font sizes never bleed across panels
-  const clipMargin = Math.max(4, Math.round(layout.fontSize * 0.16));
+  // Clip gently inside box + margin so tall Myanmar diacritics and halos never bleed across panels
+  const clipMargin = Math.max(6, Math.round(layout.fontSize * 0.3));
   ctx.beginPath();
   ctx.rect(
     drawBox.x - clipMargin,
@@ -269,32 +310,36 @@ export function drawTextRegion(
   if (style.align === "left") anchorX = drawBox.x + pad;
   if (style.align === "right") anchorX = drawBox.x + drawBox.w - pad;
 
-  // Calibrate vertical offset using actualBoundingBox metrics for Myanmar stacked glyphs
-  const sampleMetrics = ctx.measureText(layout.lines[0] || "က္ခ");
-  const ascent = sampleMetrics.actualBoundingBoxAscent || layout.fontSize * 0.72;
-  const descent = sampleMetrics.actualBoundingBoxDescent || layout.fontSize * 0.28;
-  const visualOffset = (ascent - descent) * 0.12;
-
-  const startY =
-    drawBox.y + (drawBox.h - layout.totalHeight) / 2 + layout.lineHeightPx / 2 + visualOffset;
+  // Center the exact visual ink span (first line top to last line bottom) inside drawBox
+  const inkHeight =
+    layout.lines.length > 0
+      ? (layout.lines.length - 1) * layout.lineHeightPx +
+        layout.firstAscent +
+        layout.lastDescent
+      : 0;
+  const startY = drawBox.y + (drawBox.h - inkHeight) / 2 + layout.firstAscent;
 
   const resScale = pageWidth && pageWidth > 0 ? Math.max(1, pageWidth / 1200) : Math.max(1, layout.fontSize / 24);
 
+  // Two-pass rendering: draw ALL outlines before ANY text fills so a lower line's
+  // halo never slices off the upper line's tall Burmese descenders (ြ, ု, ူ).
+  if (style.strokeWidth > 0) {
+    ctx.lineJoin = "round";
+    ctx.miterLimit = 2;
+    ctx.lineWidth = Math.min(layout.fontSize * 0.34, style.strokeWidth * 2 * resScale);
+    ctx.strokeStyle = style.strokeColor || "#FFFFFF";
+    for (let i = 0; i < layout.lines.length; i++) {
+      const line = layout.lines[i];
+      if (!line) continue;
+      ctx.strokeText(line, anchorX, startY + i * layout.lineHeightPx);
+    }
+  }
+
+  ctx.fillStyle = style.color || "#111111";
   for (let i = 0; i < layout.lines.length; i++) {
     const line = layout.lines[i];
     if (!line) continue;
-    const y = startY + i * layout.lineHeightPx;
-
-    if (style.strokeWidth > 0) {
-      ctx.lineJoin = "round";
-      ctx.miterLimit = 2;
-      ctx.lineWidth = Math.min(layout.fontSize * 0.34, style.strokeWidth * 2 * resScale);
-      ctx.strokeStyle = style.strokeColor || "#FFFFFF";
-      ctx.strokeText(line, anchorX, y);
-    }
-
-    ctx.fillStyle = style.color || "#111111";
-    ctx.fillText(line, anchorX, y);
+    ctx.fillText(line, anchorX, startY + i * layout.lineHeightPx);
   }
 
   ctx.restore();

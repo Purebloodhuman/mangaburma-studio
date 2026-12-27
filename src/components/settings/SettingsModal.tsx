@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowsClockwise,
   CheckCircle,
   Cloud,
   Cpu,
   DownloadSimple,
+  Eye,
+  EyeSlash,
   Key,
   Keyboard,
   PlugCharging,
@@ -14,6 +16,8 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { useDialogA11y } from "@/hooks/useDialogA11y";
+import { SHORTCUT_GROUPS } from "@/lib/shortcuts";
 import { engineApi } from "@/services/api";
 import { deleteApiKey, getApiKey, isTauriRuntime, saveApiKey } from "@/services/tauri";
 import { APP_VERSION, useStudioStore } from "@/stores/useStudioStore";
@@ -63,9 +67,39 @@ export const SettingsModal: React.FC = () => {
   const [selectedProv, setSelectedProv] = useState<ProviderId>(prefs.provider);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [keyDirty, setKeyDirty] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
+  const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogA11y(settingsOpen, dialogRef, () => {
+    if (confirmDeleteModelId) {
+      setConfirmDeleteModelId(null);
+    } else {
+      setSettingsOpen(false);
+    }
+  });
+
+  useEffect(() => {
+    setConfirmDeleteModelId(null);
+  }, [settingsTab, settingsOpen]);
+
+  const handleConfirmDeleteModel = async (id: string, name: string) => {
+    setDeletingModelId(id);
+    try {
+      await engineApi.deleteModel(id);
+      await refreshModels();
+      setConfirmDeleteModelId(null);
+      showToast(`Removed ${name}.`, "info");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Failed to remove ${name}`, "error");
+    } finally {
+      setDeletingModelId(null);
+    }
+  };
 
   // Close modal cleanly with Escape key
   useEffect(() => {
@@ -83,15 +117,6 @@ export const SettingsModal: React.FC = () => {
   }, [settingsOpen]);
 
   useEffect(() => {
-    if (!settingsOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSettingsOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [settingsOpen, setSettingsOpen]);
-
-  useEffect(() => {
     if (settingsOpen) {
       setSelectedProv(prefs.provider);
       setTestResult(null);
@@ -100,6 +125,7 @@ export const SettingsModal: React.FC = () => {
 
   useEffect(() => {
     if (!settingsOpen) return;
+    setShowApiKey(false);
     if (selectedProv.startsWith("cli_")) {
       setApiKeyDraft("");
       setKeyDirty(false);
@@ -248,15 +274,17 @@ export const SettingsModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[var(--color-scrim)] backdrop-blur-xs flex items-center justify-center p-4"
       onClick={() => setSettingsOpen(false)}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-4xl h-[620px] max-h-[90vh] rounded-2xl border studio-card shadow-2xl flex flex-col overflow-hidden studio-enter"
+        className="w-full max-w-4xl h-[620px] max-h-[90vh] rounded-2xl border studio-card shadow-2xl flex flex-col overflow-hidden studio-enter outline-none"
       >
         {/* Header */}
         <div className="h-13 shrink-0 px-5 border-b border-[var(--color-border)] studio-panel flex items-center justify-between gap-3">
@@ -266,17 +294,36 @@ export const SettingsModal: React.FC = () => {
             </h2>
             <div
               role="tablist"
+              aria-label="Settings sections"
+              onKeyDown={(e) => {
+                const order = ["providers", "pipeline", "models", "general"] as const;
+                const idx = order.indexOf(settingsTab);
+                if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const next = order[(idx + 1) % order.length];
+                  setSettingsOpen(true, next);
+                  document.getElementById(`settings-tab-${next}`)?.focus();
+                } else if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  const prev = order[(idx - 1 + order.length) % order.length];
+                  setSettingsOpen(true, prev);
+                  document.getElementById(`settings-tab-${prev}`)?.focus();
+                }
+              }}
               className="flex items-center gap-1 rounded-lg bg-[var(--color-primary)] border border-[var(--color-border)] p-0.5 text-xs"
             >
               {(
                 [
                   ["providers", "AI Providers & CLIs"],
+                  ["pipeline", "Pipeline"],
                   ["models", "ONNX Models"],
                   ["general", "Shortcuts & Info"],
                 ] as const
               ).map(([tab, label]) => (
                 <button
                   key={tab}
+                  id={`settings-tab-${tab}`}
+                  aria-controls={`settings-panel-${tab}`}
                   role="tab"
                   aria-selected={settingsTab === tab}
                   type="button"
@@ -305,7 +352,12 @@ export const SettingsModal: React.FC = () => {
 
         {/* Body */}
         {settingsTab === "providers" && (
-          <div className="flex-1 flex overflow-hidden">
+          <div
+            role="tabpanel"
+            id="settings-panel-providers"
+            aria-labelledby="settings-tab-providers"
+            className="flex-1 flex overflow-hidden"
+          >
             {/* Left Provider List */}
             <div className="w-60 shrink-0 border-r border-[var(--color-border)] studio-panel overflow-y-auto p-3 space-y-4">
               <div>
@@ -342,7 +394,7 @@ export const SettingsModal: React.FC = () => {
                               />
                             )}
                             {isActiveDefault && (
-                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] whitespace-nowrap">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] whitespace-nowrap">
                                 Active
                               </span>
                             )}
@@ -387,7 +439,7 @@ export const SettingsModal: React.FC = () => {
                               title={installed ? "Detected on PATH" : "Not found"}
                             />
                             {isActiveDefault && (
-                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] whitespace-nowrap">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-brand-soft)] text-[var(--color-brand-text)] whitespace-nowrap">
                                 Active
                               </span>
                             )}
@@ -437,22 +489,46 @@ export const SettingsModal: React.FC = () => {
                           <span>
                             API Key {meta.requiresApiKey ? "" : "(Optional for local endpoints)"}
                           </span>
+                          {keyDirty && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--color-warning-border)] bg-[var(--color-warning-bg)] text-[var(--color-warning-text)] font-semibold">
+                              Unsaved
+                            </span>
+                          )}
                         </span>
                         <div className="flex gap-2">
-                          <input
-                            type="password"
-                            value={apiKeyDraft}
-                            onChange={(e) => {
-                              setApiKeyDraft(e.target.value);
-                              setKeyDirty(true);
-                            }}
-                            placeholder={`Enter ${meta.name} key...`}
-                            className="flex-1 h-9 px-3 rounded-lg studio-input text-xs"
-                          />
+                          <div className="relative flex-1 min-w-0">
+                            <input
+                              type={showApiKey ? "text" : "password"}
+                              value={apiKeyDraft}
+                              onChange={(e) => {
+                                setApiKeyDraft(e.target.value);
+                                setKeyDirty(true);
+                              }}
+                              placeholder={`Enter ${meta.name} key...`}
+                              className="w-full h-9 pl-3 pr-9 rounded-lg studio-input text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowApiKey((v) => !v)}
+                              aria-label={showApiKey ? "Hide API key" : "Show API key"}
+                              title={showApiKey ? "Hide API key" : "Show API key"}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded studio-muted hover:text-[var(--color-foreground)] cursor-pointer transition-colors"
+                            >
+                              {showApiKey ? (
+                                <EyeSlash size={14} aria-hidden="true" />
+                              ) : (
+                                <Eye size={14} aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
                           <button
                             type="button"
                             onClick={() => void handleSaveKey()}
-                            className="px-3.5 h-9 rounded-lg border studio-card hover:border-[var(--color-border-strong)] font-semibold cursor-pointer whitespace-nowrap"
+                            className={`px-3.5 h-9 rounded-lg border font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                              keyDirty
+                                ? "border-[var(--color-brand)] bg-[var(--color-brand-soft)] text-[var(--color-brand-text)]"
+                                : "studio-card hover:border-[var(--color-border-strong)]"
+                            }`}
                           >
                             Save Key
                           </button>
@@ -493,7 +569,7 @@ export const SettingsModal: React.FC = () => {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold">CLI Detection Status</span>
                         {cliInfo?.installed ? (
-                          <span className="inline-flex items-center gap-1.5 text-emerald-500 text-xs">
+                          <span className="inline-flex items-center gap-1.5 text-[var(--color-success-text)] text-xs">
                             <CheckCircle size={14} weight="fill" aria-hidden="true" />
                             <span>Detected:</span>
                             <code className="text-[11px] studio-muted">{cliInfo.path}</code>
@@ -525,6 +601,7 @@ export const SettingsModal: React.FC = () => {
                           </div>
                         </div>
                         <select
+                          aria-label="Multi-page CLI batching"
                           value={prefs.batchPages}
                           onChange={(e) => updatePrefs({ batchPages: Number(e.target.value) })}
                           className="h-8 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
@@ -621,9 +698,19 @@ export const SettingsModal: React.FC = () => {
 
                     {/* Test Connection */}
                     <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--color-border)]">
-                      <div className="text-xs min-w-0 truncate">
+                      <div
+                        role="status"
+                        aria-live="polite"
+                        className="text-xs min-w-0 flex-1 break-words leading-snug"
+                      >
                         {testResult && (
-                          <span className={testResult.ok ? "text-emerald-500" : "text-red-500"}>
+                          <span
+                            className={
+                              testResult.ok
+                                ? "text-[var(--color-success-text)]"
+                                : "text-[var(--color-danger-text)]"
+                            }
+                          >
                             {testResult.message}
                           </span>
                         )}
@@ -639,8 +726,21 @@ export const SettingsModal: React.FC = () => {
                       </button>
                     </div>
                   </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
 
-                  {/* Vision-LLM OCR Fallback */}
+        {/* TAB 2: Global Pipeline & Detection Settings */}
+        {settingsTab === "pipeline" && (
+          <div
+            role="tabpanel"
+            id="settings-panel-pipeline"
+            aria-labelledby="settings-tab-pipeline"
+            className="flex-1 overflow-y-auto p-5 space-y-4 text-xs"
+          >
+            {/* Vision-LLM OCR Fallback */}
                   <div className="rounded-xl border studio-surface p-4 flex flex-wrap items-center justify-between gap-4">
                     <div className="min-w-0">
                       <div className="font-semibold">
@@ -651,6 +751,7 @@ export const SettingsModal: React.FC = () => {
                       </div>
                     </div>
                     <select
+                      aria-label="Vision-LLM fallback mode"
                       value={prefs.visionFallback}
                       onChange={(e) =>
                         updatePrefs({ visionFallback: e.target.value as VisionFallbackMode })
@@ -722,6 +823,7 @@ export const SettingsModal: React.FC = () => {
                     <button
                       type="button"
                       role="switch"
+                      aria-label="Keep character and place names in English"
                       aria-checked={effectiveKeepNames}
                       onClick={() =>
                         useStudioStore.getState().setKeepNamesInEnglish(!effectiveKeepNames)
@@ -812,18 +914,20 @@ export const SettingsModal: React.FC = () => {
                       </label>
                     </div>
                   </div>
-                </>
-              )}
-            </div>
           </div>
         )}
 
-        {/* TAB 2: ONNX Model Manager */}
+        {/* TAB 3: ONNX Model Manager */}
         {settingsTab === "models" && (
-          <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+          <div
+            role="tabpanel"
+            id="settings-panel-models"
+            aria-labelledby="settings-tab-models"
+            className="flex-1 overflow-y-auto p-5 space-y-4 text-xs"
+          >
             <div className="rounded-xl border studio-surface p-4 flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-500">
+                <div className="w-9 h-9 rounded-lg bg-[var(--color-success-bg)] border border-[var(--color-success-border)] flex items-center justify-center text-[var(--color-success-text)]">
                   <Cpu size={18} aria-hidden="true" />
                 </div>
                 <div>
@@ -841,7 +945,7 @@ export const SettingsModal: React.FC = () => {
                   type="checkbox"
                   checked={prefs.forceCpu}
                   onChange={(e) => updatePrefs({ forceCpu: e.target.checked })}
-                  className="accent-amber-500"
+                  className="accent-[var(--color-brand)]"
                 />
                 <span>Force CPU Mode</span>
               </label>
@@ -862,14 +966,16 @@ export const SettingsModal: React.FC = () => {
                             ~{m.sizeMb} MB
                           </span>
                           {m.installed && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 text-[10px] font-semibold whitespace-nowrap">
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--color-success-bg)] border border-[var(--color-success-border)] text-[var(--color-success-text)] text-[10px] font-semibold whitespace-nowrap">
                               {m.builtin ? "Bundled" : "Installed"}
                             </span>
                           )}
                         </div>
                         <p className="text-[11px] studio-muted mt-0.5">{m.description}</p>
                         {m.error && (
-                          <p className="text-[11px] text-red-500 mt-1">Error: {m.error}</p>
+                          <p className="text-[11px] text-[var(--color-danger-text)] mt-1">
+                            Error: {m.error}
+                          </p>
                         )}
                       </div>
 
@@ -890,23 +996,45 @@ export const SettingsModal: React.FC = () => {
                             onClick={() =>
                               void engineApi.cancelModelDownload(m.id).then(() => refreshModels())
                             }
-                            className="px-3 py-1.5 rounded-lg bg-red-500/20 text-red-500 hover:bg-red-500/30 font-semibold cursor-pointer whitespace-nowrap"
+                            className="px-3 py-1.5 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger-text)] hover:opacity-90 font-semibold cursor-pointer whitespace-nowrap transition-opacity"
                           >
                             Cancel
                           </button>
                         )}
                         {!m.builtin && m.installed && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void engineApi.deleteModel(m.id).then(() => refreshModels())
-                            }
-                            aria-label={`Delete ${m.name}`}
-                            className="p-1.5 rounded-lg border studio-card studio-muted hover:text-red-500 hover:border-red-500/40 cursor-pointer"
-                            title="Delete local model file"
-                          >
-                            <Trash size={14} aria-hidden="true" />
-                          </button>
+                          confirmDeleteModelId === m.id ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] studio-muted whitespace-nowrap">
+                                Remove?
+                              </span>
+                              <button
+                                type="button"
+                                disabled={deletingModelId === m.id}
+                                onClick={() => void handleConfirmDeleteModel(m.id, m.name)}
+                                className="px-2.5 py-1 rounded-lg border border-[var(--color-danger-border)] bg-[var(--color-danger-bg)] text-[var(--color-danger-text)] hover:opacity-90 text-[11px] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap transition-opacity"
+                              >
+                                {deletingModelId === m.id ? "Removing..." : "Delete"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deletingModelId === m.id}
+                                onClick={() => setConfirmDeleteModelId(null)}
+                                className="px-2.5 py-1 rounded-lg border studio-card studio-muted hover:text-[var(--color-foreground)] text-[11px] cursor-pointer disabled:opacity-50 whitespace-nowrap transition-colors"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteModelId(m.id)}
+                              aria-label={`Delete ${m.name}`}
+                              className="p-1.5 rounded-lg border studio-card studio-muted hover:text-[var(--color-danger-text)] hover:border-[var(--color-danger-border)] cursor-pointer transition-colors"
+                              title="Delete local model file"
+                            >
+                              <Trash size={14} aria-hidden="true" />
+                            </button>
+                          )
                         )}
                       </div>
                     </div>
@@ -940,7 +1068,12 @@ export const SettingsModal: React.FC = () => {
 
         {/* TAB 3: General & Shortcuts */}
         {settingsTab === "general" && (
-          <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+          <div
+            role="tabpanel"
+            id="settings-panel-general"
+            aria-labelledby="settings-tab-general"
+            className="flex-1 overflow-y-auto p-5 space-y-4 text-xs"
+          >
             <div className="rounded-xl border studio-surface p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -975,7 +1108,7 @@ export const SettingsModal: React.FC = () => {
                           updateProgress.phase === "installing"
                         }
                         onClick={() => void installAppUpdate()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--color-brand)] text-zinc-950 font-semibold cursor-pointer hover:opacity-90 disabled:opacity-60 transition-opacity whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--color-brand)] text-[var(--color-on-brand)] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-60 transition-opacity whitespace-nowrap"
                       >
                         <span>
                           {updateProgress.phase === "downloading"
@@ -1064,32 +1197,7 @@ export const SettingsModal: React.FC = () => {
                 <span>Studio Keyboard Shortcuts</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 pt-1">
-                {[
-                  ["Next / Previous Page", "PageDown / PageUp"],
-                  ["Quick Page Flip (Anytime)", "Alt + ← / →"],
-                  ["Quick Page Flip (No Box)", "← / →"],
-                  ["Mark Reviewed & Next Page", "Ctrl + Enter"],
-                  ["Edit Selected Bubble Text", "Enter"],
-                  ["Step Next / Prev Bubble", "Tab / Shift+Tab"],
-                  ["Exit Input / Deselect Box", "Esc"],
-                  ["Hide / Show Box Outlines", "H"],
-                  ["Re-Clean Selected Box", "R"],
-                  ["View: Transl / Orig / Clean / Split", "1 / 2 / 3 / 4"],
-                  ["Peek Original English", "Hold O or 0"],
-                  ["Fit Page to Viewport", "F or Ctrl+0"],
-                  ["Zoom In / Out", "+ / - or Pinch"],
-                  ["Selected Bubble Font Size ±2px", "Ctrl + ] / ["],
-                  ["Find & Replace in Chapter", "Ctrl + H"],
-                  ["Select / Add Box / Clean Up", "V / A / B"],
-                  ["Cleanup Brush Size", "[ / ]"],
-                  ["Pan Canvas", "Space + Drag"],
-                  ["Nudge Selected Box", "Arrow / Shift+Arrow"],
-                  ["Delete Box & Restore Art", "Delete"],
-                  ["Translate Current Page", "Ctrl + T"],
-                  ["Open Export Modal", "Ctrl + E"],
-                  ["Shortcuts Cheat Sheet", "?"],
-                  ["Undo / Redo", "Ctrl+Z / Ctrl+Y"],
-                ].map(([action, key]) => (
+                {SHORTCUT_GROUPS.flatMap((group) => group.items).map(([action, key]) => (
                   <div
                     key={action}
                     className="flex justify-between items-center py-1.5 border-b border-[var(--color-border)]"
