@@ -7,12 +7,13 @@ from typing import Any, Callable, Optional
 import httpx
 
 from core.interfaces import BaseTranslator, TranslatedItem, TranslationItem
+from core.languages import get_language_spec
 from core.schemas import GlossaryEntry, TranslationTone, TranslatorConfig
 from llm.base import (
     build_manga_system_prompt,
     build_translation_user_prompt,
     find_translation_quality_issues,
-    normalize_myanmar_unicode,
+    normalize_translated_text,
     parse_translation_response,
 )
 from llm.retry import (
@@ -62,12 +63,21 @@ class ClaudeTranslator(BaseTranslator):
             return [], context_summary
 
         model = (config.model or DEFAULT_CLAUDE_MODEL).strip()
+        src_spec = get_language_spec(config.sourceLanguage, default="en")
+        tgt_spec = get_language_spec(config.targetLanguage, default="my")
         system_prompt = build_manga_system_prompt(
             tone=tone,
             glossary=glossary,
             keep_names_in_english=config.keepNamesInEnglish,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
         )
-        user_prompt = build_translation_user_prompt(items, context_summary=context_summary)
+        user_prompt = build_translation_user_prompt(
+            items,
+            context_summary=context_summary,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
+        )
 
         user_content: Any = user_prompt
         if page_image_jpeg:
@@ -135,7 +145,9 @@ class ClaudeTranslator(BaseTranslator):
                 b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
             ).strip()
             try:
-                parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
+                parsed_items, summary = parse_translation_response(
+                    raw_text, [it.id for it in items], target_lang=tgt_spec.code
+                )
             except ValueError as parse_exc:
                 if attempt_num <= max(1, config.maxRetries):
                     raise RetryableAPIError(
@@ -144,7 +156,12 @@ class ClaudeTranslator(BaseTranslator):
                         retry_after_sec=1.0,
                     )
                 raise
-            quality_issues = find_translation_quality_issues(items, parsed_items)
+            quality_issues = find_translation_quality_issues(
+                items,
+                parsed_items,
+                source_lang=src_spec.code,
+                target_lang=tgt_spec.code,
+            )
             if quality_issues and state["quality_retries"] < 1 and attempt_num <= config.maxRetries:
                 state["quality_retries"] += 1
                 raise RetryableAPIError(
@@ -173,10 +190,14 @@ class ClaudeTranslator(BaseTranslator):
             raise ValueError("Claude API key is required for Vision OCR fallback.")
         model = (config.visionModel or config.model or DEFAULT_CLAUDE_MODEL).strip()
         b64 = base64.b64encode(image_png_bytes).decode("ascii")
+        src_spec = get_language_spec(config.sourceLanguage, default="en")
+        tgt_spec = get_language_spec(config.targetLanguage, default="my")
         system_prompt = build_manga_system_prompt(
             tone=tone,
             glossary=glossary,
             keep_names_in_english=config.keepNamesInEnglish,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
         )
         body = {
             "model": model,
@@ -197,9 +218,9 @@ class ClaudeTranslator(BaseTranslator):
                         {
                             "type": "text",
                             "text": (
-                                "Read the exact English manga text in this speech bubble image and translate it "
-                                "into natural Burmese (Myanmar Unicode). Output JSON only: "
-                                "{\"english\": \"...\", \"burmese\": \"...\"}"
+                                f"Read the exact {src_spec.name} manga text in this speech bubble image and translate it "
+                                f"into natural {tgt_spec.name} ({tgt_spec.native}). Output JSON only: "
+                                "{\"source\": \"...\", \"translated\": \"...\"}"
                             ),
                         },
                     ],
@@ -224,9 +245,9 @@ class ClaudeTranslator(BaseTranslator):
         parsed = _extract_json_object(raw)
         if not isinstance(parsed, dict):
             raise RuntimeError("Claude Vision did not return a JSON object")
-        return str(parsed.get("english", "")).strip(), normalize_myanmar_unicode(
-            str(parsed.get("burmese", ""))
-        )
+        src_text = str(parsed.get("source") or parsed.get("english") or "").strip()
+        tgt_text = str(parsed.get("translated") or parsed.get("burmese") or "")
+        return src_text, normalize_translated_text(tgt_text, target_lang=tgt_spec.code)
 
     async def test_connection(self, config: TranslatorConfig) -> dict:
         if not config.apiKey:

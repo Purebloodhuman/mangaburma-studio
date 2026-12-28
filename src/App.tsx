@@ -122,7 +122,7 @@ export const App: React.FC = () => {
     return (
       <div className="h-screen w-screen studio-bg flex flex-col items-center justify-center gap-3">
         <SpinnerGap size={28} className="text-[var(--color-brand)] animate-spin" aria-hidden="true" />
-        <p className="text-sm font-heading font-semibold">Starting MangaBurma Studio & ONNX Engine...</p>
+        <p className="text-sm font-heading font-semibold">Starting Mango Studio & ONNX Engine...</p>
         <p className="text-xs studio-muted">Connecting to local Python sidecar on 127.0.0.1</p>
       </div>
     );

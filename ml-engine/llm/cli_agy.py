@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from core.interfaces import BaseTranslator, TranslatedItem, TranslationItem
+from core.languages import get_language_spec
 from core.schemas import GlossaryEntry, TranslationTone, TranslatorConfig
 from llm.base import (
     TRANSLATION_JSON_SCHEMA,
@@ -57,14 +58,16 @@ class AgyCLITranslator(BaseTranslator):
                         (scratch / safe_name).write_bytes(jpg_bytes)
                         staged_image_names.append(safe_name)
 
+            src_spec = get_language_spec(config.sourceLanguage, default="en")
+            tgt_spec = get_language_spec(config.targetLanguage, default="my")
             visual_note = ""
             if staged_image_names:
                 files_str = ", ".join(staged_image_names)
                 visual_note = (
                     f"VISUAL CONTEXT AVAILABLE: The numbered manga page image(s) ({files_str}) "
                     "are in your current working directory. Inspect them FIRST to visually verify "
-                    "the exact English lettering inside every orange #1, #2, #3... box (fixing any "
-                    "OCR typos or missing spaces) and check speaker expressions/genders for accurate Burmese pronouns.\n\n"
+                    f"the exact {src_spec.name} lettering inside every orange #1, #2, #3... box (fixing any "
+                    f"OCR typos or missing spaces) and check speaker expressions/genders for accurate {tgt_spec.name} register/pronouns.\n\n"
                 )
 
             full_prompt = (
@@ -73,9 +76,16 @@ class AgyCLITranslator(BaseTranslator):
                     tone=tone,
                     glossary=glossary,
                     keep_names_in_english=config.keepNamesInEnglish,
+                    source_lang=src_spec.code,
+                    target_lang=tgt_spec.code,
                 )
                 + "\n\n"
-                + build_translation_user_prompt(items, context_summary=context_summary)
+                + build_translation_user_prompt(
+                    items,
+                    context_summary=context_summary,
+                    source_lang=src_spec.code,
+                    target_lang=tgt_spec.code,
+                )
             )
 
             # `agy -p` ignores piped stdin when a prompt argument is given.
@@ -88,8 +98,8 @@ class AgyCLITranslator(BaseTranslator):
                 prompt_file = scratch / "prompt.txt"
                 prompt_file.write_text(full_prompt, encoding="utf-8")
                 prompt_arg = (
-                    "Read prompt.txt in the current directory and translate every listed "
-                    "English manga region into pure Myanmar Unicode Burmese JSON matching the schema."
+                    f"Read prompt.txt in the current directory and translate every listed "
+                    f"{src_spec.name} manga region into natural {tgt_spec.name} JSON matching the schema."
                 )
 
             args = [
@@ -161,20 +171,27 @@ class AgyCLITranslator(BaseTranslator):
                     )
                 raise RuntimeError(f"Antigravity CLI failed (code {res.returncode}): {err_msg}")
 
-            translated, summary = parse_translation_response(res.stdout, [it.id for it in items])
+            translated, summary = parse_translation_response(
+                res.stdout, [it.id for it in items], target_lang=tgt_spec.code
+            )
             if not any(t.burmese.strip() for t in translated):
                 raise RuntimeError(
                     f"Antigravity CLI returned empty translations (summary: {summary[:160]})."
                 )
 
             # One clean auto-retry if a lightweight model leaked foreign scripts or truncated a note
-            quality_issues = find_translation_quality_issues(items, translated)
+            quality_issues = find_translation_quality_issues(
+                items,
+                translated,
+                source_lang=src_spec.code,
+                target_lang=tgt_spec.code,
+            )
             if quality_issues and not (cancel_event and cancel_event.is_set()):
                 bullet_list = "\n".join(f"- {rid}: {desc}" for rid, desc in quality_issues[:6])
                 fix_prompt = (
                     full_prompt
-                    + "\n\nIMPORTANT CORRECTION: Rewrite cleanly in pure Myanmar Unicode only "
-                    "(zero Thai/Lao/Ethiopic/Georgian/CJK characters, never truncate long notes):\n"
+                    + f"\n\nIMPORTANT CORRECTION: Rewrite cleanly in natural {tgt_spec.name} only "
+                    "(no leaked foreign characters, never truncate long notes):\n"
                     + bullet_list
                 )
                 if not is_win_shim and len(fix_prompt) <= 22000:
@@ -182,8 +199,8 @@ class AgyCLITranslator(BaseTranslator):
                 else:
                     (scratch / "prompt.txt").write_text(fix_prompt, encoding="utf-8")
                     fix_arg = (
-                        "Read prompt.txt in the current directory and translate every listed "
-                        "English manga region into pure Myanmar Unicode Burmese JSON matching the schema."
+                        f"Read prompt.txt in the current directory and translate every listed "
+                        f"{src_spec.name} manga region into natural {tgt_spec.name} JSON matching the schema."
                     )
                 retry_args = [
                     "-p",
@@ -208,7 +225,9 @@ class AgyCLITranslator(BaseTranslator):
                 )
                 if res2.returncode == 0:
                     try:
-                        t2, s2 = parse_translation_response(res2.stdout, [it.id for it in items])
+                        t2, s2 = parse_translation_response(
+                            res2.stdout, [it.id for it in items], target_lang=tgt_spec.code
+                        )
                         if any(t.burmese.strip() for t in t2):
                             return t2, s2 or summary
                     except Exception:

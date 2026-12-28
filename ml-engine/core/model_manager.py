@@ -28,7 +28,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         id="rapidocr_en",
         name="RapidOCR (ONNX Base Engine)",
         filename="builtin",
-        description="Fast local ONNX PaddleOCR text detector & baseline recognizer (bundled).",
+        description="Fast local ONNX PaddleOCR text detector & Chinese/English baseline recognizer (bundled).",
         size_mb=15.0,
         url="",
         builtin=True,
@@ -40,6 +40,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         description="Dedicated English recognition model for crisp word spacing and zero CJK glitches on English manga.",
         size_mb=8.6,
         url="https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv3/en_PP-OCRv3_rec_infer.onnx",
+    ),
+    "rapidocr_ja_rec": ModelSpec(
+        id="rapidocr_ja_rec",
+        name="Japanese Comic OCR Model (PP-OCRv3 JA)",
+        filename="japan_PP-OCRv3_rec_infer.onnx",
+        description="Dedicated Japanese recognition model (Hiragana, Katakana & Kanji) for raw Japanese manga.",
+        size_mb=11.2,
+        url="https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv3/japan_PP-OCRv3_rec_infer.onnx",
     ),
     "comic_text_detector": ModelSpec(
         id="comic_text_detector",

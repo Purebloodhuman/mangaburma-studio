@@ -9,7 +9,7 @@ from core.interfaces import BaseDetector, DetectedRegion
 from core.model_manager import model_manager
 from core.onnx_runtime import create_session
 from core.schemas import BoundingBox, DetectionScope, ReadingDirection, RegionType
-from pipeline.ocr import clean_english_ocr_text
+from pipeline.ocr import clean_ocr_text
 
 
 LineBox = tuple[int, int, int, int, float, str]
@@ -351,6 +351,7 @@ class ComicTextDetectorONNX(BaseDetector):
         image_bgr: np.ndarray,
         ocr_engine=None,
         scope: DetectionScope = "bubbles_and_margins",
+        source_lang: str = "en",
     ) -> list[DetectedRegion]:
         orig_h, orig_w = image_bgr.shape[:2]
         session = self._ensure_session()
@@ -361,7 +362,9 @@ class ComicTextDetectorONNX(BaseDetector):
             except Exception as exc:
                 print(f"[Detector] ONNX inference fallback triggered: {exc}")
         if not regions:
-            regions = self._detect_fallback(image_bgr, ocr_engine=ocr_engine, scope=scope)
+            regions = self._detect_fallback(
+                image_bgr, ocr_engine=ocr_engine, scope=scope, source_lang=source_lang
+            )
         regions = deduplicate_detections(regions, orig_w, orig_h)
         regions = resolve_adjacent_overlaps(regions, orig_w, orig_h)
         return regions
@@ -479,6 +482,7 @@ class ComicTextDetectorONNX(BaseDetector):
         image_bgr: np.ndarray,
         ocr_engine=None,
         scope: DetectionScope = "bubbles_and_margins",
+        source_lang: str = "en",
     ) -> list[DetectedRegion]:
         """
         Lightweight local fallback detector using RapidOCR line boxes clustered into
@@ -490,7 +494,10 @@ class ComicTextDetectorONNX(BaseDetector):
         min_conf = 0.28 if scope == "all_including_sfx" else 0.45
 
         if ocr_engine is not None:
-            raw_lines = ocr_engine.detect_full_page_lines(image_bgr)
+            try:
+                raw_lines = ocr_engine.detect_full_page_lines(image_bgr, source_lang=source_lang)
+            except TypeError:
+                raw_lines = ocr_engine.detect_full_page_lines(image_bgr)
             for item in raw_lines:
                 if len(item) == 6:
                     x1, y1, x2, y2, conf, text = item
@@ -637,7 +644,10 @@ class ComicTextDetectorONNX(BaseDetector):
                     group_lines,
                     key=lambda it: (round(((it[1] + it[3]) * 0.5) / line_bucket), (it[0] + it[2]) * 0.5),
                 )
-                grouped_ocr_text = clean_english_ocr_text([it[5] for it in ordered_lines if it[5].strip()])
+                grouped_ocr_text = clean_ocr_text(
+                    [it[5] for it in ordered_lines if it[5].strip()],
+                    source_lang=source_lang,
+                )
 
             # Re-run high-res crop OCR only when needed: vertical rotated strips, bubbles where
             # interior recovery expanded enough to catch a missed word/line (e.g. 'COULD'),

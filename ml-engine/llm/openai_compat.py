@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from core.interfaces import BaseTranslator, TranslatedItem, TranslationItem
+from core.languages import get_language_spec
 from core.schemas import GlossaryEntry, TranslationTone, TranslatorConfig
 from llm.base import (
     TRANSLATION_JSON_SCHEMA,
@@ -15,7 +16,7 @@ from llm.base import (
     build_translation_user_prompt,
     clamp_effort,
     find_translation_quality_issues,
-    normalize_myanmar_unicode,
+    normalize_translated_text,
     parse_translation_response,
 )
 from llm.retry import (
@@ -48,8 +49,8 @@ class OpenAICompatTranslator(BaseTranslator):
         if config.apiKey:
             headers["Authorization"] = f"Bearer {config.apiKey}"
         if provider == "openrouter":
-            headers["HTTP-Referer"] = "https://mangaburma.local"
-            headers["X-Title"] = "MangaBurma Studio"
+            headers["HTTP-Referer"] = "https://mangostudio.local"
+            headers["X-Title"] = "Mango Studio"
         return base, model, headers
 
     async def translate_batch(
@@ -69,12 +70,21 @@ class OpenAICompatTranslator(BaseTranslator):
             return [], context_summary
 
         base, model, headers = self._resolve_endpoint(config)
+        src_spec = get_language_spec(config.sourceLanguage, default="en")
+        tgt_spec = get_language_spec(config.targetLanguage, default="my")
         system_prompt = build_manga_system_prompt(
             tone=tone,
             glossary=glossary,
             keep_names_in_english=config.keepNamesInEnglish,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
         )
-        user_prompt = build_translation_user_prompt(items, context_summary=context_summary)
+        user_prompt = build_translation_user_prompt(
+            items,
+            context_summary=context_summary,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
+        )
 
         user_content: Any = user_prompt
         if page_image_jpeg and config.provider in ("openai", "openrouter"):
@@ -94,7 +104,7 @@ class OpenAICompatTranslator(BaseTranslator):
                 {
                     "type": "json_schema",
                     "json_schema": {
-                        "name": "manga_burmese_translation",
+                        "name": "manga_translation",
                         "strict": True,
                         "schema": TRANSLATION_JSON_SCHEMA,
                     },
@@ -169,7 +179,9 @@ class OpenAICompatTranslator(BaseTranslator):
             if not raw_text:
                 raise RetryableAPIError(502, "Translator returned empty content")
             try:
-                parsed_items, summary = parse_translation_response(raw_text, [it.id for it in items])
+                parsed_items, summary = parse_translation_response(
+                    raw_text, [it.id for it in items], target_lang=tgt_spec.code
+                )
             except ValueError as parse_exc:
                 if attempt_num <= max(1, config.maxRetries):
                     raise RetryableAPIError(
@@ -178,7 +190,12 @@ class OpenAICompatTranslator(BaseTranslator):
                         retry_after_sec=1.0,
                     )
                 raise
-            quality_issues = find_translation_quality_issues(items, parsed_items)
+            quality_issues = find_translation_quality_issues(
+                items,
+                parsed_items,
+                source_lang=src_spec.code,
+                target_lang=tgt_spec.code,
+            )
             if quality_issues and state["quality_retries"] < 1 and attempt_num <= config.maxRetries:
                 state["quality_retries"] += 1
                 raise RetryableAPIError(
@@ -206,10 +223,14 @@ class OpenAICompatTranslator(BaseTranslator):
         base, model, headers = self._resolve_endpoint(config)
         vision_model = (config.visionModel or model).strip()
         b64 = base64.b64encode(image_png_bytes).decode("ascii")
+        src_spec = get_language_spec(config.sourceLanguage, default="en")
+        tgt_spec = get_language_spec(config.targetLanguage, default="my")
         system_prompt = build_manga_system_prompt(
             tone=tone,
             glossary=glossary,
             keep_names_in_english=config.keepNamesInEnglish,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
         )
         body = {
             "model": vision_model,
@@ -221,9 +242,9 @@ class OpenAICompatTranslator(BaseTranslator):
                         {
                             "type": "text",
                             "text": (
-                                "Read the exact English manga dialogue in this speech bubble image and translate it "
-                                "into natural Burmese (Myanmar Unicode). Return JSON only: "
-                                "{\"english\": \"...\", \"burmese\": \"...\"}"
+                                f"Read the exact {src_spec.name} manga dialogue in this speech bubble image and translate it "
+                                f"into natural {tgt_spec.name} ({tgt_spec.native}). Return JSON only: "
+                                "{\"source\": \"...\", \"translated\": \"...\"}"
                             ),
                         },
                         {
@@ -245,9 +266,9 @@ class OpenAICompatTranslator(BaseTranslator):
         parsed = _extract_json_object(str(raw or ""))
         if not isinstance(parsed, dict):
             raise RuntimeError("Vision API did not return a JSON object")
-        return str(parsed.get("english", "")).strip(), normalize_myanmar_unicode(
-            str(parsed.get("burmese", ""))
-        )
+        src_text = str(parsed.get("source") or parsed.get("english") or "").strip()
+        tgt_text = str(parsed.get("translated") or parsed.get("burmese") or "")
+        return src_text, normalize_translated_text(tgt_text, target_lang=tgt_spec.code)
 
     async def test_connection(self, config: TranslatorConfig) -> dict:
         if config.provider in ("openai", "openrouter") and not config.apiKey:

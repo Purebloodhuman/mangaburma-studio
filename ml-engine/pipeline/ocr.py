@@ -37,10 +37,21 @@ def clean_english_ocr_text(lines: list[str]) -> str:
     return joined
 
 
+def clean_ocr_text(lines: list[str], source_lang: str = "en") -> str:
+    """Join manga bubble lines using spacing rules appropriate for the source script."""
+    if source_lang in ("ja", "zh-Hans", "zh-Hant"):
+        cleaned = [raw.strip() for raw in lines if raw and raw.strip()]
+        return re.sub(r"[ \t]+", "", "".join(cleaned)).strip()
+    if source_lang == "my":
+        cleaned = [raw.strip() for raw in lines if raw and raw.strip()]
+        return re.sub(r"\s+", " ", " ".join(cleaned)).strip()
+    return clean_english_ocr_text(lines)
+
+
 class RapidOCREngine(BaseOCR):
     def __init__(self) -> None:
-        self._engine: Optional[object] = None
-        self._loaded_rec_path: Optional[str] = None
+        # Cache RapidOCR instances per OCR mode ("en", "ja", "zh")
+        self._engines: dict[str, tuple[object, Optional[str]]] = {}
         self._auto_fetch_attempted: bool = False
         self._lock = threading.RLock()
 
@@ -79,42 +90,56 @@ class RapidOCREngine(BaseOCR):
             print(f"[OCR] Using bundled fallback model (English rec model unavailable offline: {exc})")
             return None
 
-    def _get_engine(self):
+    def _get_engine(self, source_lang: str = "en"):
         if RapidOCR is None:
             raise RuntimeError("rapidocr-onnxruntime is not installed")
+        mode = (
+            "en"
+            if source_lang == "en"
+            else "ja"
+            if source_lang == "ja"
+            else "zh"
+        )
         with self._lock:
-            en_rec_path = self._ensure_english_rec_model()
-            if self._engine is None or self._loaded_rec_path != en_rec_path:
-                # Disable 180° angle classifier (`use_cls=False`) so short uppercase comic words
-                # never flip upside-down, and use English-dedicated PP-OCRv3 rec when available
-                # for accurate English word spacing and zero CJK character hallucinations.
-                # Raise det_limit_side_len from 736 -> 1280 and relax det_box_thresh to 0.42 so
-                # tiny 2-3 letter bubbles (like "IT...") aren't dropped before OCR, with no false
-                # positives or speed loss in 5-page benchmarks.
-                if en_rec_path:
-                    self._engine = RapidOCR(
+            rec_path: Optional[str] = None
+            if mode == "en":
+                rec_path = self._ensure_english_rec_model()
+            elif mode == "ja":
+                ja_path = model_manager.get_model_path("rapidocr_ja_rec")
+                rec_path = str(ja_path) if ja_path is not None else None
+
+            cached = self._engines.get(mode)
+            if cached is None or cached[1] != rec_path:
+                # Disable 180° angle classifier (`use_cls=False`) so short uppercase words
+                # never flip upside-down. Use det_limit_side_len=1280 and det_box_thresh=0.42
+                # so tiny 2-3 letter bubbles aren't dropped before OCR.
+                if rec_path:
+                    engine = RapidOCR(
                         use_cls=False,
-                        rec_model_path=en_rec_path,
+                        rec_model_path=rec_path,
                         det_limit_side_len=1280,
                         det_box_thresh=0.42,
                     )
                 else:
-                    self._engine = RapidOCR(
+                    engine = RapidOCR(
                         use_cls=False,
                         det_limit_side_len=1280,
                         det_box_thresh=0.42,
                     )
-                self._loaded_rec_path = en_rec_path
-            return self._engine
+                self._engines[mode] = (engine, rec_path)
+            return self._engines[mode][0]
 
     def detect_full_page_lines(
-        self, image_bgr: np.ndarray, max_dim: int = 2048
+        self,
+        image_bgr: np.ndarray,
+        max_dim: int = 2048,
+        source_lang: str = "en",
     ) -> list[tuple[int, int, int, int, float, str]]:
         """
         Run RapidOCR on a full page (downscaled to <=max_dim for 4x-5x speed on 4K scans)
         and map every detected text line box straight back to full native resolution.
         """
-        engine = self._get_engine()
+        engine = self._get_engine(source_lang)
         orig_h, orig_w = image_bgr.shape[:2]
         longest = max(orig_h, orig_w)
         if max_dim > 0 and longest > max_dim:
@@ -147,11 +172,11 @@ class RapidOCREngine(BaseOCR):
             boxes.append((x1, y1, x2, y2, score, text))
         return boxes
 
-    def recognize(self, crop_bgr: np.ndarray) -> OCRResult:
+    def recognize(self, crop_bgr: np.ndarray, source_lang: str = "en") -> OCRResult:
         if crop_bgr is None or crop_bgr.size == 0:
             return OCRResult(text="", confidence=0.0)
 
-        engine = self._get_engine()
+        engine = self._get_engine(source_lang)
         h, w = crop_bgr.shape[:2]
 
         # Pad around bubble crop so RapidOCR detector never clips boundary glyphs
@@ -202,11 +227,16 @@ class RapidOCREngine(BaseOCR):
 
         lines = [e[2] for e in entries]
         avg_conf = sum(e[3] for e in entries) / len(entries)
-        return OCRResult(text=clean_english_ocr_text(lines), confidence=round(avg_conf, 4))
+        return OCRResult(
+            text=clean_ocr_text(lines, source_lang=source_lang),
+            confidence=round(avg_conf, 4),
+        )
 
-    def recognize_rotated(self, crop_bgr: np.ndarray) -> tuple[OCRResult, float]:
+    def recognize_rotated(
+        self, crop_bgr: np.ndarray, source_lang: str = "en"
+    ) -> tuple[OCRResult, float]:
         """
-        Read a 90°-rotated vertical English strip by testing both upright orientations:
+        Read a 90°-rotated vertical strip by testing both upright orientations:
           - rotate 90° CCW -> recovers text written rotated +90° clockwise (top faces right)
           - rotate 90° CW  -> recovers text written rotated -90° counter-clockwise (top faces left)
         Returns (best_ocr_result, canvas_rotation_degrees).
@@ -214,10 +244,13 @@ class RapidOCREngine(BaseOCR):
         ccw = cv2.rotate(crop_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
         cw = cv2.rotate(crop_bgr, cv2.ROTATE_90_CLOCKWISE)
 
-        res_cw_text = self.recognize(ccw)  # original text was +90° CW
-        res_ccw_text = self.recognize(cw)  # original text was -90° CCW
+        res_cw_text = self.recognize(ccw, source_lang=source_lang)  # original text was +90° CW
+        res_ccw_text = self.recognize(cw, source_lang=source_lang)  # original text was -90° CCW
 
         def score(r: OCRResult) -> float:
+            if source_lang in ("ja", "zh-Hans", "zh-Hant"):
+                cjk_chars = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", r.text))
+                return r.confidence * (cjk_chars + len(r.text.strip()) * 0.5)
             # Prefer real English words with spaces and high OCR confidence
             words = re.findall(r"[A-Za-z]{2,}", r.text)
             letters = sum(len(w) for w in words)

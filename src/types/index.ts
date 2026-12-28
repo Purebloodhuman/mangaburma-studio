@@ -1,5 +1,6 @@
 export type ReadingDirection = "rtl" | "ltr";
 export type TranslationTone = "colloquial" | "formal" | "action";
+export type LanguageCode = "en" | "my" | "ja" | "zh-Hans" | "zh-Hant";
 export type PageStatus = "pending" | "processing" | "review" | "done" | "error";
 export type RegionType = "bubble" | "narration" | "floating" | "manual";
 export type AutoFitMode = "compact" | "balanced" | "large" | "max";
@@ -96,6 +97,8 @@ export interface ProjectData {
   updatedAt: string;
   readingDirection: ReadingDirection;
   tone: TranslationTone;
+  sourceLanguage?: LanguageCode;
+  targetLanguage?: LanguageCode;
   keepNamesInEnglish?: boolean;
   seriesGlossaryId?: string | null;
   glossary: GlossaryEntry[];
@@ -112,6 +115,8 @@ export interface ProjectSummary {
   translatedCount: number;
   coverPageId: string | null;
   coverFile: string | null;
+  sourceLanguage?: LanguageCode;
+  targetLanguage?: LanguageCode;
 }
 
 export interface TranslatorConfig {
@@ -130,6 +135,8 @@ export interface TranslatorConfig {
   pageContextMode?: PageContextMode;
   forceCpu: boolean;
   detectionScope: DetectionScope;
+  sourceLanguage?: LanguageCode;
+  targetLanguage?: LanguageCode;
   keepNamesInEnglish: boolean;
   maxRetries: number;
   requestDelaySec: number;
@@ -214,6 +221,7 @@ export interface ExportConfig {
   includeComicInfo: boolean;
   title: string | null;
   readingDirection: ReadingDirection;
+  targetLanguage?: LanguageCode;
   stripWidthMode: "widest" | "narrowest" | "custom";
   stripCustomWidth: number;
   stripGapPx: number;

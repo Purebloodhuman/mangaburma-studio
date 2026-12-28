@@ -6,6 +6,7 @@ import type {
   ExportConfig,
   ExportResult,
   GlossaryEntry,
+  LanguageCode,
   LocalCliStatus,
   ModelStatus,
   PageRecord,
@@ -158,12 +159,20 @@ class EngineClient {
   createProject(
     name: string,
     readingDirection: "rtl" | "ltr" = "rtl",
-    defaultFitMode: AutoFitMode = "balanced"
+    defaultFitMode: AutoFitMode = "balanced",
+    sourceLanguage: LanguageCode = "en",
+    targetLanguage: LanguageCode = "my"
   ) {
     return this.request<ProjectData>("/api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, readingDirection, defaultFitMode }),
+      body: JSON.stringify({
+        name,
+        readingDirection,
+        defaultFitMode,
+        sourceLanguage,
+        targetLanguage,
+      }),
     });
   }
 

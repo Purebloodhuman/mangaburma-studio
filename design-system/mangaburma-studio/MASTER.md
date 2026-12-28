@@ -1,7 +1,7 @@
-# MangaBurma Studio — Design System Master File
+# Mango Studio — Design System Master File
 
 > **Source of truth:** Mirrors the live CSS variables and layered components in [`src/index.css`](../../src/index.css).
-> **Product:** English → Burmese (Myanmar Unicode) Manga Translator & Typesetting Desktop Studio (Tauri v2 + React 19 + FastAPI/ONNX).
+> **Product:** Multi-Language Both-Way Manga Translator & Typesetting Desktop Studio (**English · Burmese · Japanese · Chinese Simplified · Chinese Traditional**, Tauri v2 + React 19 + FastAPI/ONNX).
 > **Design Dials:** Motion 4/10 (Crisp studio transitions, `prefers-reduced-motion` honored) | Density 8/10 (Dense studio workspace, collapsible/resizable sidebars).
 
 ---

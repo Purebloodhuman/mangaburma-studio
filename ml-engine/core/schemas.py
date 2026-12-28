@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
+from core.languages import LanguageCode  # noqa: F401
+
 
 ReadingDirection = Literal["rtl", "ltr"]
 TranslationTone = Literal["colloquial", "formal", "action"]
@@ -99,6 +101,8 @@ class ProjectData(BaseModel):
     updatedAt: str
     readingDirection: ReadingDirection = "rtl"
     tone: TranslationTone = "colloquial"
+    sourceLanguage: LanguageCode = "en"
+    targetLanguage: LanguageCode = "my"
     keepNamesInEnglish: bool = False
     seriesGlossaryId: Optional[str] = None
     glossary: list[GlossaryEntry] = Field(default_factory=list)
@@ -115,6 +119,8 @@ class ProjectSummary(BaseModel):
     translatedCount: int
     coverPageId: Optional[str] = None
     coverFile: Optional[str] = None
+    sourceLanguage: LanguageCode = "en"
+    targetLanguage: LanguageCode = "my"
 
 
 class TranslatorConfig(BaseModel):
@@ -133,6 +139,8 @@ class TranslatorConfig(BaseModel):
     pageContextMode: PageContextMode = "auto"
     forceCpu: bool = False
     detectionScope: DetectionScope = "bubbles_and_margins"
+    sourceLanguage: LanguageCode = "en"
+    targetLanguage: LanguageCode = "my"
     keepNamesInEnglish: bool = False
     maxRetries: int = 4
     requestDelaySec: float = 0.0
@@ -185,6 +193,7 @@ class ExportConfig(BaseModel):
     includeComicInfo: bool = True
     title: Optional[str] = None
     readingDirection: ReadingDirection = "rtl"
+    targetLanguage: LanguageCode = "my"
     stripWidthMode: Literal["widest", "narrowest", "custom"] = "widest"
     stripCustomWidth: int = 1000
     stripGapPx: int = 0

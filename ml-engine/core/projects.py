@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from core.config import PROJECTS_DIR
+from core.languages import LanguageCode, get_language_spec
 from core.schemas import AutoFitMode, PageRecord, ProjectData, ProjectSummary
 
 
@@ -192,18 +193,26 @@ class ProjectStore:
         name: str,
         reading_direction: str = "rtl",
         default_fit_mode: AutoFitMode = "balanced",
+        source_language: LanguageCode = "en",
+        target_language: LanguageCode = "my",
     ) -> ProjectData:
         pid = uuid.uuid4().hex[:12]
         self.ensure_dirs(pid)
         ts = now_iso()
+        src_spec = get_language_spec(source_language, default="en")
+        tgt_spec = get_language_spec(target_language, default="my")
         data = ProjectData(
             id=pid,
             name=name.strip() or "Untitled Chapter",
             createdAt=ts,
             updatedAt=ts,
             readingDirection="ltr" if reading_direction == "ltr" else "rtl",
+            sourceLanguage=src_spec.code,
+            targetLanguage=tgt_spec.code,
         )
         data.defaultStyle.fitMode = default_fit_mode
+        data.defaultStyle.fontFamily = tgt_spec.default_font
+        data.defaultStyle.lineHeight = tgt_spec.default_line_height
         self.save_project(data)
         return data
 
@@ -272,6 +281,8 @@ class ProjectStore:
                     translatedCount=translated,
                     coverPageId=first.id if first else None,
                     coverFile=first.originalFile if first else None,
+                    sourceLanguage=data.sourceLanguage,
+                    targetLanguage=data.targetLanguage,
                 )
                 self._summary_cache[child.name] = (mtime, summary)
                 seen_ids.add(child.name)

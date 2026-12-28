@@ -195,15 +195,16 @@ export const InteractiveCanvas: React.FC = () => {
     () => (page?.regions || []).filter((r) => !r.deleted),
     [page?.regions]
   );
+  const projectTargetLang = useStudioStore((s) => s.project?.targetLanguage ?? "my");
   const errorRegionIds = useMemo(() => {
     const set = new Set<string>();
     for (const r of visibleRegions) {
-      if (getRegionQaIssues(r, projectKeepNames).some((i) => i.severity === "error")) {
+      if (getRegionQaIssues(r, projectKeepNames, projectTargetLang).some((i) => i.severity === "error")) {
         set.add(r.id);
       }
     }
     return set;
-  }, [visibleRegions, projectKeepNames]);
+  }, [visibleRegions, projectKeepNames, projectTargetLang]);
   const selectedRegion = useMemo(
     () => visibleRegions.find((r) => r.id === selectedRegionId) || null,
     [visibleRegions, selectedRegionId]
@@ -649,7 +650,8 @@ export const InteractiveCanvas: React.FC = () => {
         const text = (reg.burmeseText || "").trim();
         if (ctx && text) {
           const vis = pg.regions.filter((r) => !r.deleted);
-          const pageBase = computePageDialogueFontSize(ctx, vis, pg.width);
+          const tgtLang = st.project?.targetLanguage ?? "my";
+          const pageBase = computePageDialogueFontSize(ctx, vis, pg.width, tgtLang);
           const rotDeg = reg.style.rotation || 0;
           const normMod = Math.abs(((rotDeg % 180) + 180) % 180);
           const isQuarterTurn = normMod > 45 && normMod < 135;
@@ -668,7 +670,8 @@ export const InteractiveCanvas: React.FC = () => {
             reg.style,
             reg.regionType,
             pg.width,
-            pageBase
+            pageBase,
+            tgtLang
           ).fontSize;
         }
       }
@@ -1185,9 +1188,14 @@ export const InteractiveCanvas: React.FC = () => {
         }
 
         ctx.scale(previewScale, previewScale);
-        const pageBaseFontSize = computePageDialogueFontSize(ctx, visibleRegions, page.width);
+        const pageBaseFontSize = computePageDialogueFontSize(
+          ctx,
+          visibleRegions,
+          page.width,
+          projectTargetLang
+        );
         for (const reg of visibleRegions) {
-          drawTextRegion(ctx, reg, page.width, pageBaseFontSize);
+          drawTextRegion(ctx, reg, page.width, pageBaseFontSize, projectTargetLang);
         }
         ctx.restore();
       });
@@ -1197,7 +1205,7 @@ export const InteractiveCanvas: React.FC = () => {
       cancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [page?.id, bufferW, bufferH, previewScale, visibleRegions, compareMode, splitRatio, peekOriginal]);
+  }, [page?.id, bufferW, bufferH, previewScale, visibleRegions, compareMode, splitRatio, peekOriginal, projectTargetLang]);
 
   const clientToImageCoords = (clientX: number, clientY: number) => {
     const canvas = baseCanvasRef.current;

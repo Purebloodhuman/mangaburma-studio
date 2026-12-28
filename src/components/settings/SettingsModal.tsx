@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowsClockwise,
+  ArrowsLeftRight,
   CheckCircle,
   Cloud,
   Cpu,
@@ -17,6 +18,7 @@ import {
 } from "@phosphor-icons/react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useDialogA11y } from "@/hooks/useDialogA11y";
+import { SUPPORTED_LANGUAGES } from "@/lib/languages";
 import { SHORTCUT_GROUPS } from "@/lib/shortcuts";
 import { engineApi } from "@/services/api";
 import { deleteApiKey, getApiKey, isTauriRuntime, saveApiKey } from "@/services/tauri";
@@ -26,6 +28,7 @@ import {
   REASONING_LABELS,
   type AutoFitMode,
   type DetectionScope,
+  type LanguageCode,
   type ProviderId,
   type ReasoningEffort,
   type VisionFallbackMode,
@@ -872,12 +875,84 @@ export const SettingsModal: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Default Translation Languages */}
+                  <div className="rounded-xl border studio-surface p-4 space-y-2.5">
+                    <div>
+                      <div className="font-semibold">Default Translation Languages</div>
+                      <div className="text-[11px] studio-muted mt-0.5">
+                        Choose the default source and target languages for newly created chapters. You can swap or change languages anytime on Home or in the Editor toolbar.
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex-1 min-w-[160px] space-y-1">
+                        <span className="text-[11px] studio-muted block">Source Language</span>
+                        <select
+                          aria-label="Default source language"
+                          value={prefs.defaultSourceLanguage ?? "en"}
+                          onChange={(e) =>
+                            useStudioStore
+                              .getState()
+                              .setDefaultLanguages(
+                                e.target.value as LanguageCode,
+                                prefs.defaultTargetLanguage ?? "my"
+                              )
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
+                        >
+                          {SUPPORTED_LANGUAGES.map((l) => (
+                            <option key={l.code} value={l.code}>
+                              {l.name} ({l.nativeName})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          useStudioStore
+                            .getState()
+                            .setDefaultLanguages(
+                              prefs.defaultTargetLanguage ?? "my",
+                              prefs.defaultSourceLanguage ?? "en"
+                            )
+                        }
+                        title="Swap default source and target languages"
+                        aria-label="Swap default source and target languages"
+                        className="mt-5 h-9 px-2.5 rounded-lg border studio-card hover:border-[var(--color-brand)] hover:text-[var(--color-brand-text)] cursor-pointer transition-colors shrink-0"
+                      >
+                        <ArrowsLeftRight size={15} aria-hidden="true" />
+                      </button>
+                      <label className="flex-1 min-w-[160px] space-y-1">
+                        <span className="text-[11px] studio-muted block">Target Language</span>
+                        <select
+                          aria-label="Default target language"
+                          value={prefs.defaultTargetLanguage ?? "my"}
+                          onChange={(e) =>
+                            useStudioStore
+                              .getState()
+                              .setDefaultLanguages(
+                                prefs.defaultSourceLanguage ?? "en",
+                                e.target.value as LanguageCode
+                              )
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
+                        >
+                          {SUPPORTED_LANGUAGES.map((l) => (
+                            <option key={l.code} value={l.code}>
+                              {l.name} ({l.nativeName})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
                   {/* Keep Character Names in English Option */}
                   <div className="rounded-xl border studio-surface p-4 flex items-center justify-between gap-4">
                     <div>
-                      <div className="font-semibold">Keep Character & Place Names in English</div>
+                      <div className="font-semibold">Keep Character &amp; Place Names Original (English / Romanized)</div>
                       <div className="text-[11px] studio-muted mt-0.5">
-                        Leave proper names in original English/Romanized spelling inside Burmese dialogue (e.g., <code>Yamato က အဲဒီလို ပြောခဲ့တာလား?</code>, <code>Conan-kun</code>) instead of transliterating them into Myanmar script.
+                        Leave proper names in their original/Romanized spelling inside translated dialogue instead of transliterating them (unless overridden in your glossary).
                       </div>
                     </div>
                     <button
@@ -1138,7 +1213,7 @@ export const SettingsModal: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="font-heading font-bold flex items-center gap-2">
-                    <span>MangaBurma Studio</span>
+                    <span>Mango Studio</span>
                     <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border studio-card studio-muted">
                       v{APP_VERSION}
                     </span>

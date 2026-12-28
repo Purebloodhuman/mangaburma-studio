@@ -18,6 +18,7 @@ from core.projects import project_store
 from core.schemas import (
     AutoFitMode,
     ExportConfig,
+    LanguageCode,
     GlossaryEntry,
     ManualCleanRegionRequest,
     ManualCleanupRequest,
@@ -162,6 +163,8 @@ class CreateProjectBody(BaseModel):
     name: str = "Untitled Chapter"
     readingDirection: str = "rtl"
     defaultFitMode: AutoFitMode = "balanced"
+    sourceLanguage: LanguageCode = "en"
+    targetLanguage: LanguageCode = "my"
 
 
 class ImportPathsBody(BaseModel):
@@ -222,6 +225,8 @@ async def create_project(body: CreateProjectBody):
         body.name,
         reading_direction=body.readingDirection,
         default_fit_mode=body.defaultFitMode,
+        source_language=body.sourceLanguage,
+        target_language=body.targetLanguage,
     )
     return proj.model_dump()
 
@@ -573,6 +578,8 @@ async def export_project(
 
     try:
         config = ExportConfig.model_validate_json(config_json)
+        if not config.targetLanguage:
+            config.targetLanguage = project.targetLanguage
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid export config: {exc}")
 

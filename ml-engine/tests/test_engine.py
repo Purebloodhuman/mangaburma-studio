@@ -975,3 +975,83 @@ def test_default_fit_mode_persistence_and_legacy_fallback(tmp_path: Path):
     assert reloaded.defaultStyle.fitMode == "max"
 
 
+def test_multilanguage_prompts_parsers_exports_and_project_defaults(tmp_path: Path):
+    from exporter.cbz import build_comic_info_xml
+    from llm.base import (
+        build_manga_system_prompt,
+        build_translation_user_prompt,
+        find_translation_quality_issues,
+        parse_translation_response,
+    )
+    from pipeline.ocr import clean_ocr_text
+
+    # 1. OCR spacing helper preserves CJK tightness and English spaces
+    assert clean_ocr_text(["本当 に", "大丈夫？"], source_lang="ja") == "本当に大丈夫？"
+    assert clean_ocr_text(["WAIT A", "SECOND!"], source_lang="en") == "WAIT A SECOND!"
+
+    # 2. Both-way dynamic system/user prompts
+    ja_en = build_manga_system_prompt(source_lang="ja", target_lang="en")
+    assert "Japanese-to-English" in ja_en
+    my_en = build_manga_system_prompt(source_lang="my", target_lang="en")
+    assert "Burmese-to-English" in my_en
+    en_zhs = build_manga_system_prompt(source_lang="en", target_lang="zh-Hans")
+    assert "Simplified Chinese" in en_zhs
+    en_zht = build_manga_system_prompt(source_lang="en", target_lang="zh-Hant")
+    assert "Traditional Chinese" in en_zht
+
+    items = [TranslationItem(id="r1", english="お前は誰だ？", region_type="bubble")]
+    user_prompt = build_translation_user_prompt(items, source_lang="ja", target_lang="en")
+    assert '"translated"' in user_prompt
+    assert '"source_language": "Japanese"' in user_prompt
+
+    # 3. Parser accepts BOTH new "translated" field and legacy "burmese" field
+    new_parsed, _ = parse_translation_response(
+        '{"translations":[{"id":"r1","translated":"Who are you?"}],"summary":"Intro"}',
+        ["r1"],
+        target_lang="en",
+    )
+    assert new_parsed[0].burmese == "Who are you?"
+    legacy_parsed, _ = parse_translation_response(
+        '{"translations":[{"id":"r1","burmese":"မင်းဘယ်သူလဲ?"}],"summary":"Intro"}',
+        ["r1"],
+        target_lang="my",
+    )
+    assert legacy_parsed[0].burmese == "မင်းဘယ်သူလဲ?"
+
+    # 4. Target-aware foreign script leak detection
+    assert find_translation_quality_issues(
+        [TranslationItem(id="r1", english="Who are you?", region_type="bubble")],
+        [TranslatedItem(id="r1", burmese="你是谁？")],
+        source_lang="en",
+        target_lang="zh-Hans",
+    ) == []
+    assert len(find_translation_quality_issues(
+        [TranslationItem(id="r1", english="Who are you?", region_type="bubble")],
+        [TranslatedItem(id="r1", burmese="你是の谁？")],
+        source_lang="en",
+        target_lang="zh-Hans",
+    )) == 1
+    assert find_translation_quality_issues(
+        [TranslationItem(id="r1", english="Who are you?", region_type="bubble")],
+        [TranslatedItem(id="r1", burmese="お前は誰だ？")],
+        source_lang="en",
+        target_lang="ja",
+    ) == []
+
+    # 5. Project defaults & ComicInfo LanguageISO match target language
+    store = ProjectStore(tmp_path / "projects_i18n")
+    proj = store.create_project("Raw JP", source_language="ja", target_language="en")
+    assert proj.sourceLanguage == "ja"
+    assert proj.targetLanguage == "en"
+    assert proj.defaultStyle.fontFamily == "Space Grotesk"
+
+    xml_en = build_comic_info_xml("Raw JP", 5, "rtl", target_language="en").decode("utf-8")
+    assert "<LanguageISO>en</LanguageISO>" in xml_en
+    assert "<Translator>Mango Studio</Translator>" in xml_en
+    xml_ja = build_comic_info_xml("Chapter", 5, "rtl", target_language="ja").decode("utf-8")
+    assert "<LanguageISO>ja</LanguageISO>" in xml_ja
+    xml_zh = build_comic_info_xml("Chapter", 5, "rtl", target_language="zh-Hans").decode("utf-8")
+    assert "<LanguageISO>zh</LanguageISO>" in xml_zh
+
+
+

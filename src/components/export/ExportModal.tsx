@@ -20,6 +20,7 @@ import {
   loadSavedExportPrefs,
   type SavedExportPrefs,
 } from "@/lib/export/exportProject";
+import { getLanguageMeta } from "@/lib/languages";
 import { renderPageToBlob } from "@/lib/renderer/pageRenderer";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickFolderNative, revealPath } from "@/services/tauri";
@@ -202,6 +203,8 @@ export const ExportModal: React.FC = () => {
           : undefined;
       const reqMaxDim =
         imageFormat !== "png" && scaledMaxDim && scaledMaxDim <= 4096 ? scaledMaxDim : undefined;
+      const targetLang = project.targetLanguage ?? "my";
+      const langMeta = getLanguageMeta(targetLang, "my");
       const blob = await renderPageToBlob(
         engineApi.fileUrl(project.id, srcRel, imageCacheBust, reqMaxDim),
         activePage.width,
@@ -209,13 +212,14 @@ export const ExportModal: React.FC = () => {
         activePage.regions,
         mime,
         quality / 100,
-        maxWidth > 0 ? maxWidth : null
+        maxWidth > 0 ? maxWidth : null,
+        targetLang
       );
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
       const baseName = activePage.filename.replace(/\.[^.]+$/, "");
-      a.download = `${baseName}_MM.${imageFormat}`;
+      a.download = `${baseName}_${langMeta.exportSuffix}.${imageFormat}`;
       document.body.appendChild(a);
       a.click();
       a.remove();

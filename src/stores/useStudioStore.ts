@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { getLanguageMeta } from "@/lib/languages";
 import { exportProjectHeadless, loadSavedExportPrefs } from "@/lib/export/exportProject";
 import { detectClientPlatform, hasReadyReleaseAsset } from "@/lib/updater/releaseCheck";
 import { engineApi } from "@/services/api";
@@ -23,6 +24,7 @@ import type {
   EngineHealth,
   ExportFormat,
   GlossaryEntry,
+  LanguageCode,
   LocalCliStatus,
   ModelStatus,
   ProjectData,
@@ -41,7 +43,7 @@ import { DEFAULT_TEXT_STYLE } from "@/types";
 const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
 const THEME_STORAGE_KEY = "mangaburma_theme_v1";
 const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.2.4";
+export const APP_VERSION = "0.3.0";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
 
@@ -166,6 +168,8 @@ interface SavedProviderPrefs {
   detectionScope: DetectionScope;
   keepNamesInEnglish: boolean;
   defaultFitMode: AutoFitMode;
+  defaultSourceLanguage: LanguageCode;
+  defaultTargetLanguage: LanguageCode;
   maxRetries: number;
   requestDelaySec: number;
 }
@@ -206,6 +210,8 @@ const DEFAULT_PREFS: SavedProviderPrefs = {
   detectionScope: "bubbles_and_margins",
   keepNamesInEnglish: false,
   defaultFitMode: "balanced",
+  defaultSourceLanguage: "en",
+  defaultTargetLanguage: "my",
   maxRetries: 4,
   requestDelaySec: 0,
 };
@@ -400,6 +406,9 @@ interface StudioState {
   setTone: (tone: TranslationTone) => void;
   setKeepNamesInEnglish: (enabled: boolean) => void;
   setDefaultFitMode: (mode: AutoFitMode) => void;
+  setDefaultLanguages: (source: LanguageCode, target: LanguageCode) => void;
+  setProjectLanguages: (source: LanguageCode, target: LanguageCode) => void;
+  swapProjectLanguages: () => void;
   setSeriesGlossaryId: (seriesId: string | null) => void;
   setGlossary: (glossary: GlossaryEntry[]) => void;
   refreshSeriesGlossaries: () => Promise<void>;
@@ -559,7 +568,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   createAndOpenProject: async (name, direction = "rtl") => {
     const keepNames = Boolean(get().prefs.keepNamesInEnglish);
     const defaultFitMode = get().prefs.defaultFitMode ?? "balanced";
-    let project = await engineApi.createProject(name, direction, defaultFitMode);
+    const sourceLang = get().prefs.defaultSourceLanguage ?? "en";
+    const targetLang = get().prefs.defaultTargetLanguage ?? "my";
+    let project = await engineApi.createProject(
+      name,
+      direction,
+      defaultFitMode,
+      sourceLang,
+      targetLang
+    );
     if (keepNames && !project.keepNamesInEnglish) {
       project = await engineApi.saveProject({ ...project, keepNamesInEnglish: true });
     }
@@ -838,7 +855,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             error: null,
           },
         });
-        get().showToast("Update installed! Restarting MangaBurma Studio...", "success");
+        get().showToast("Update installed! Restarting Mango Studio...", "success");
         await relaunchApp();
       } catch (err) {
         if (stoppedEngine) {
@@ -1765,6 +1782,57 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         draft.defaultStyle = { ...draft.defaultStyle, fitMode: defaultFitMode };
       }, false);
     }
+  },
+
+  setDefaultLanguages: (defaultSourceLanguage, defaultTargetLanguage) => {
+    get().updatePrefs({ defaultSourceLanguage, defaultTargetLanguage });
+  },
+
+  setProjectLanguages: (sourceLanguage, targetLanguage) => {
+    get().updatePrefs({
+      defaultSourceLanguage: sourceLanguage,
+      defaultTargetLanguage: targetLanguage,
+    });
+    if (!get().project) return;
+    get().applyProjectMutation((draft) => {
+      const prevTgt = getLanguageMeta(draft.targetLanguage ?? "my", "my");
+      const nextTgt = getLanguageMeta(targetLanguage, "my");
+      draft.sourceLanguage = sourceLanguage;
+      draft.targetLanguage = targetLanguage;
+      if (draft.defaultStyle.fontFamily === prevTgt.defaultFont) {
+        draft.defaultStyle = {
+          ...draft.defaultStyle,
+          fontFamily: nextTgt.defaultFont,
+          lineHeight: nextTgt.defaultLineHeight,
+        };
+      }
+      // Also update empty/default-font regions when switching target language before translating
+      if (prevTgt.code !== nextTgt.code) {
+        for (const pg of draft.pages) {
+          for (const reg of pg.regions) {
+            if (
+              !reg.deleted &&
+              !reg.burmeseText.trim() &&
+              reg.style.fontFamily === prevTgt.defaultFont
+            ) {
+              reg.style = {
+                ...reg.style,
+                fontFamily: nextTgt.defaultFont,
+                lineHeight: nextTgt.defaultLineHeight,
+              };
+            }
+          }
+        }
+      }
+    }, false);
+  },
+
+  swapProjectLanguages: () => {
+    const proj = get().project;
+    if (!proj) return;
+    const src = proj.sourceLanguage ?? "en";
+    const tgt = proj.targetLanguage ?? "my";
+    get().setProjectLanguages(tgt, src);
   },
 
   setSeriesGlossaryId: (seriesGlossaryId) => {

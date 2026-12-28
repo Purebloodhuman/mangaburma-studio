@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   ArrowSquareOut,
+  ArrowsLeftRight,
   BookOpenText,
   Check,
   Cpu,
@@ -22,15 +23,17 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { BatchQueuePanel } from "@/components/upload/BatchQueuePanel";
+import { SUPPORTED_LANGUAGES, getLanguageMeta } from "@/lib/languages";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickFolderNative, pickMangaFilesNative } from "@/services/tauri";
 import { APP_VERSION, useStudioStore } from "@/stores/useStudioStore";
+import type { LanguageCode } from "@/types";
 
 const WORKFLOW_STEPS = [
   { num: "01", title: "Upload", desc: "Images, folders, ZIP or CBZ" },
-  { num: "02", title: "Translate", desc: "Local ONNX + Cloud / CLI LLM" },
-  { num: "03", title: "Review & Edit", desc: "WYSIWYG Burmese typesetting" },
-  { num: "04", title: "Export", desc: "PNG, ZIP, CBZ, PDF, EPUB, Strip" },
+  { num: "02", title: "OCR & Clean", desc: "Local ONNX + auto Vision OCR" },
+  { num: "03", title: "Translate Any Pair", desc: "EN · MY · JA · ZH-S · ZH-T" },
+  { num: "04", title: "Typeset & Export", desc: "PNG, ZIP, CBZ, PDF, EPUB, Strip" },
 ] as const;
 
 export const ProjectHome: React.FC = () => {
@@ -57,6 +60,11 @@ export const ProjectHome: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [newName, setNewName] = useState("");
   const [direction, setDirection] = useState<"rtl" | "ltr">("rtl");
+  const defaultSourceLang = useStudioStore((s) => s.prefs.defaultSourceLanguage ?? "en");
+  const defaultTargetLang = useStudioStore((s) => s.prefs.defaultTargetLanguage ?? "my");
+  const setDefaultLanguages = useStudioStore((s) => s.setDefaultLanguages);
+  const [sourceLang, setSourceLang] = useState<LanguageCode>(defaultSourceLang);
+  const [targetLang, setTargetLang] = useState<LanguageCode>(defaultTargetLang);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(false);
@@ -126,7 +134,13 @@ export const ProjectHome: React.FC = () => {
     let createdId: string | null = null;
     try {
       const defaultFitMode = useStudioStore.getState().prefs.defaultFitMode ?? "balanced";
-      let created = await engineApi.createProject(title, direction, defaultFitMode);
+      let created = await engineApi.createProject(
+        title,
+        direction,
+        defaultFitMode,
+        sourceLang,
+        targetLang
+      );
       createdId = created.id;
       if (useStudioStore.getState().prefs.keepNamesInEnglish && !created.keepNamesInEnglish) {
         created = await engineApi.saveProject({ ...created, keepNamesInEnglish: true });
@@ -213,14 +227,14 @@ export const ProjectHome: React.FC = () => {
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-heading font-bold tracking-tight leading-none truncate">
-                MangaBurma Studio
+                Mango Studio
               </h1>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border studio-surface studio-muted">
                 v{APP_VERSION}
               </span>
             </div>
             <p className="text-[11px] studio-muted mt-1 truncate">
-              English → Burmese Manga Translator & Typesetter
+              Multi-Language Manga Translator & Typesetter
             </p>
           </div>
         </div>
@@ -380,7 +394,7 @@ export const ProjectHome: React.FC = () => {
                   )}
                 </div>
                 <p className="text-xs studio-muted mt-1">
-                  Drop English manga pages, chapter folders, or ZIP/CBZ archives — locally auto-saved with zero login.
+                  Drop manga pages, chapter folders, or ZIP/CBZ archives — translate both ways across EN, MY, JA &amp; Chinese with zero login.
                 </p>
               </div>
 
@@ -391,8 +405,59 @@ export const ProjectHome: React.FC = () => {
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="Chapter name (optional)"
                   aria-label="New chapter name"
-                  className="h-9 px-3 rounded-lg studio-input text-xs w-52"
+                  className="h-9 px-3 rounded-lg studio-input text-xs w-44"
                 />
+                <div
+                  role="group"
+                  aria-label="Translation language pair"
+                  className="inline-flex items-center gap-1 h-9 px-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-primary)] text-xs"
+                >
+                  <select
+                    aria-label="Source language"
+                    value={sourceLang}
+                    onChange={(e) => {
+                      const next = e.target.value as LanguageCode;
+                      setSourceLang(next);
+                      setDefaultLanguages(next, targetLang);
+                    }}
+                    className="h-7 px-1 rounded bg-transparent text-xs font-medium cursor-pointer text-[var(--color-foreground)] focus:outline-none"
+                  >
+                    {SUPPORTED_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.shortLabel}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSourceLang(targetLang);
+                      setTargetLang(sourceLang);
+                      setDefaultLanguages(targetLang, sourceLang);
+                    }}
+                    title="Swap source and target languages"
+                    aria-label="Swap source and target languages"
+                    className="p-1 rounded studio-muted hover:text-[var(--color-brand-text)] hover:bg-[var(--color-secondary)] cursor-pointer transition-colors"
+                  >
+                    <ArrowsLeftRight size={13} aria-hidden="true" />
+                  </button>
+                  <select
+                    aria-label="Target language"
+                    value={targetLang}
+                    onChange={(e) => {
+                      const next = e.target.value as LanguageCode;
+                      setTargetLang(next);
+                      setDefaultLanguages(sourceLang, next);
+                    }}
+                    className="h-7 px-1 rounded bg-transparent text-xs font-semibold cursor-pointer text-[var(--color-brand-text)] focus:outline-none"
+                  >
+                    {SUPPORTED_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.shortLabel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <div
                   role="group"
                   aria-label="Reading direction"
@@ -747,8 +812,12 @@ export const ProjectHome: React.FC = () => {
                           <div className="text-sm font-heading font-semibold truncate">
                             {proj.name}
                           </div>
-                          <div className="text-[11px] studio-muted mt-0.5">
-                            Updated {new Date(proj.updatedAt).toLocaleDateString()}
+                          <div className="text-[11px] studio-muted mt-0.5 flex items-center gap-1.5">
+                            <span>Updated {new Date(proj.updatedAt).toLocaleDateString()}</span>
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-primary)] border border-[var(--color-border)] text-[var(--color-foreground)] whitespace-nowrap">
+                              {getLanguageMeta(proj.sourceLanguage ?? "en", "en").shortLabel} →{" "}
+                              {getLanguageMeta(proj.targetLanguage ?? "my", "my").shortLabel}
+                            </span>
                           </div>
                         </button>
 

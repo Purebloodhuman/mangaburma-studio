@@ -23,14 +23,15 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { getFontsForLanguage, getLanguageMeta } from "@/lib/languages";
 import { getRegionQaIssues, type QaIssue } from "@/lib/qa/regionQa";
 import { measureRegionDisplayFontSize } from "@/lib/renderer/pageRenderer";
 import { engineApi } from "@/services/api";
 import { useStudioStore } from "@/stores/useStudioStore";
 import {
   AUTO_FIT_MODES,
-  MYANMAR_FONTS,
   type GlossaryEntry,
+  type LanguageCode,
   type TextRegion,
   type TranslationTone,
 } from "@/types";
@@ -103,6 +104,8 @@ const BufferedAxisInput: React.FC<BufferedAxisInputProps> = ({
 
 interface RegionCardProps {
   pageId: string;
+  sourceLangCode: LanguageCode;
+  targetLangCode: LanguageCode;
   reg: TextRegion;
   idx: number;
   isSelected: boolean;
@@ -119,6 +122,8 @@ interface RegionCardProps {
 const RegionTranslationCard = React.memo<RegionCardProps>(
   ({
     pageId,
+    sourceLangCode,
+    targetLangCode,
     reg,
     idx,
     isSelected,
@@ -255,7 +260,7 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
                 }
               }}
               onChange={(e) => onUpdate(pageId, reg.id, { englishText: e.target.value })}
-              placeholder="Detected English text..."
+              placeholder={`Detected ${getLanguageMeta(sourceLangCode, "en").name} text...`}
               className="w-full rounded-md studio-input px-2 py-1.5 text-xs resize-none mb-2 disabled:opacity-60"
             />
           </>
@@ -268,7 +273,7 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
               if (!isSelected) onSelect(reg.id);
               setEditingEnglish(true);
             }}
-            title="Click to edit English OCR"
+            title={`Click to edit ${getLanguageMeta(sourceLangCode, "en").name} OCR`}
             className="w-full mb-1.5 rounded-md border border-transparent hover:border-[var(--color-border-strong)] bg-[var(--color-primary)]/70 px-2 py-1 text-left flex items-start justify-between gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
           >
             <span className="text-[11px] studio-muted line-clamp-2 leading-snug min-w-0 flex-1">
@@ -280,7 +285,8 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
 
         <div className="flex items-center justify-between mb-0.5 gap-2">
           <label className="text-[10px] font-semibold text-[var(--color-brand-text)]">
-            Burmese (Myanmar Unicode)
+            {getLanguageMeta(targetLangCode, "my").name}{" "}
+            {targetLangCode === "my" ? "(Myanmar Unicode)" : `(${getLanguageMeta(targetLangCode, "my").nativeName})`}
           </label>
           <div className="flex items-center gap-1.5">
             {isBusy && (
@@ -297,7 +303,7 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
           data-burmese-input={reg.id}
           rows={3}
           disabled={isBusy}
-          aria-label={`Burmese translation for bubble ${idx + 1}`}
+          aria-label={`${getLanguageMeta(targetLangCode, "my").name} translation for bubble ${idx + 1}`}
           value={reg.burmeseText}
           onClick={(e) => e.stopPropagation()}
           onFocus={() => {
@@ -311,8 +317,10 @@ const RegionTranslationCard = React.memo<RegionCardProps>(
             }
           }}
           onChange={(e) => onUpdate(pageId, reg.id, { burmeseText: e.target.value })}
-          placeholder="မြန်မာဘာသာပြန် ရေးထည့်ပါ..."
-          className="w-full rounded-md studio-input px-2.5 py-2 text-sm font-myanmar resize-y disabled:opacity-60"
+          placeholder={getLanguageMeta(targetLangCode, "my").placeholder}
+          className={`w-full rounded-md studio-input px-2.5 py-2 text-sm resize-y disabled:opacity-60 ${
+            targetLangCode === "my" ? "font-myanmar" : ""
+          }`}
         />
       </div>
     );
@@ -332,6 +340,14 @@ export const RightInspector: React.FC = () => {
   );
   const projectPages = useStudioStore((s) => s.project?.pages ?? null);
   const projectTone = useStudioStore((s) => s.project?.tone ?? "colloquial");
+  const projectSourceLang = useStudioStore((s) => s.project?.sourceLanguage ?? "en");
+  const projectTargetLang = useStudioStore((s) => s.project?.targetLanguage ?? "my");
+  const srcLangMeta = getLanguageMeta(projectSourceLang, "en");
+  const tgtLangMeta = getLanguageMeta(projectTargetLang, "my");
+  const targetFontOptions = useMemo(
+    () => getFontsForLanguage(projectTargetLang),
+    [projectTargetLang]
+  );
   const projectGlossary = useStudioStore((s) => s.project?.glossary ?? []);
   const projectKeepNames = useStudioStore(
     (s) => s.project?.keepNamesInEnglish ?? s.prefs.keepNamesInEnglish ?? false
@@ -421,10 +437,10 @@ export const RightInspector: React.FC = () => {
   const qaMap = useMemo(() => {
     const map = new Map<string, QaIssue[]>();
     for (const r of regions) {
-      map.set(r.id, getRegionQaIssues(r, projectKeepNames));
+      map.set(r.id, getRegionQaIssues(r, projectKeepNames, projectTargetLang));
     }
     return map;
-  }, [regions, projectKeepNames]);
+  }, [regions, projectKeepNames, projectTargetLang]);
 
   const flaggedRegions = useMemo(
     () => regions.filter((r) => (qaMap.get(r.id)?.length || 0) > 0),
@@ -481,8 +497,13 @@ export const RightInspector: React.FC = () => {
 
   const computedAutoFontSize = useMemo(() => {
     if (!selectedRegion || !page) return 18;
-    return measureRegionDisplayFontSize(selectedRegion, page.width, page.regions);
-  }, [selectedRegion, page]);
+    return measureRegionDisplayFontSize(
+      selectedRegion,
+      page.width,
+      page.regions,
+      projectTargetLang
+    );
+  }, [selectedRegion, page, projectTargetLang]);
 
   const focusBurmeseInput = useCallback((regionId: string) => {
     requestAnimationFrame(() => {
@@ -594,7 +615,7 @@ export const RightInspector: React.FC = () => {
       if (pg.excluded) continue;
       for (const r of pg.regions) {
         if (r.deleted) continue;
-        if (getRegionQaIssues(r, keepNames).length > 0) {
+        if (getRegionQaIssues(r, keepNames, proj.targetLanguage ?? "my").length > 0) {
           orderedHits.push({ pageId: pg.id, regionId: r.id });
         }
       }
@@ -794,7 +815,7 @@ export const RightInspector: React.FC = () => {
         {(
           [
             ["translations", "Translations", Translate],
-            ["style", "Burmese Style", PaintBrush],
+            ["style", "Text Style", PaintBrush],
             ["glossary", "Glossary", BookBookmark],
           ] as const
         ).map(([id, label, Icon]) => (
@@ -942,17 +963,21 @@ export const RightInspector: React.FC = () => {
                       }}
                       placeholder={
                         findField === "burmese"
-                          ? "Find Burmese text (e.g. အခိုင်)..."
-                          : "Find English OCR text..."
+                          ? `Find ${tgtLangMeta.name} text...`
+                          : `Find ${srcLangMeta.name} OCR text...`
                       }
-                      className="w-full h-7 px-2 rounded studio-input text-xs font-myanmar"
+                      className={`w-full h-7 px-2 rounded studio-input text-xs ${
+                        projectTargetLang === "my" && findField === "burmese" ? "font-myanmar" : ""
+                      }`}
                     />
                     <input
                       type="text"
                       aria-label="Replace with text"
                       value={replaceValue}
                       onChange={(e) => setReplaceValue(e.target.value)}
-                      className="w-full h-7 px-2 rounded studio-input text-xs font-myanmar"
+                      className={`w-full h-7 px-2 rounded studio-input text-xs ${
+                        projectTargetLang === "my" && findField === "burmese" ? "font-myanmar" : ""
+                      }`}
                       placeholder="Replace with..."
                     />
                   </div>
@@ -964,8 +989,8 @@ export const RightInspector: React.FC = () => {
                         onChange={(e) => setFindField(e.target.value as "burmese" | "english")}
                         className="h-6 px-1.5 rounded studio-input text-[10px] cursor-pointer"
                       >
-                        <option value="burmese">Burmese</option>
-                        <option value="english">English</option>
+                        <option value="burmese">{tgtLangMeta.name}</option>
+                        <option value="english">{srcLangMeta.name}</option>
                       </select>
                       <select
                         aria-label="Search scope"
@@ -1092,6 +1117,8 @@ export const RightInspector: React.FC = () => {
                   <RegionTranslationCard
                     key={reg.id}
                     pageId={page.id}
+                    sourceLangCode={projectSourceLang}
+                    targetLangCode={projectTargetLang}
                     reg={reg}
                     idx={realIdx === -1 ? 0 : realIdx}
                     isSelected={reg.id === selectedRegionId}
@@ -1182,7 +1209,7 @@ export const RightInspector: React.FC = () => {
                       {
                         label: "Dialogue",
                         patch: {
-                          fontFamily: "Noto Sans Myanmar",
+                          fontFamily: tgtLangMeta.defaultFont,
                           bold: false,
                           italic: false,
                           color: "#111111",
@@ -1196,7 +1223,7 @@ export const RightInspector: React.FC = () => {
                       {
                         label: "Shout",
                         patch: {
-                          fontFamily: "Noto Sans Myanmar",
+                          fontFamily: tgtLangMeta.defaultFont,
                           bold: true,
                           italic: false,
                           color: "#111111",
@@ -1210,7 +1237,7 @@ export const RightInspector: React.FC = () => {
                       {
                         label: "Narration",
                         patch: {
-                          fontFamily: "Noto Serif Myanmar",
+                          fontFamily: tgtLangMeta.serifFont,
                           bold: false,
                           italic: false,
                           color: "#111111",
@@ -1224,7 +1251,8 @@ export const RightInspector: React.FC = () => {
                       {
                         label: "Whisper",
                         patch: {
-                          fontFamily: "Padauk",
+                          fontFamily:
+                            projectTargetLang === "my" ? "Padauk" : tgtLangMeta.defaultFont,
                           bold: false,
                           italic: true,
                           color: "#444444",
@@ -1238,7 +1266,7 @@ export const RightInspector: React.FC = () => {
                       {
                         label: "Dark Bubble",
                         patch: {
-                          fontFamily: "Noto Sans Myanmar",
+                          fontFamily: tgtLangMeta.defaultFont,
                           bold: false,
                           italic: false,
                           color: "#FAFAFA",
@@ -1252,7 +1280,7 @@ export const RightInspector: React.FC = () => {
                       {
                         label: "SFX Halo",
                         patch: {
-                          fontFamily: "Noto Sans Myanmar",
+                          fontFamily: tgtLangMeta.defaultFont,
                           bold: true,
                           italic: false,
                           color: "#111111",
@@ -1295,20 +1323,27 @@ export const RightInspector: React.FC = () => {
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-[11px] studio-muted block">Myanmar Unicode Font</label>
+                <label className="text-[11px] studio-muted block">
+                  {tgtLangMeta.name} Font
+                </label>
                 <select
-                  aria-label="Myanmar Unicode font"
+                  aria-label={`${tgtLangMeta.name} font`}
                   value={selectedRegion.style.fontFamily}
                   onChange={(e) =>
                     updateRegionStyle(page.id, selectedRegion.id, { fontFamily: e.target.value })
                   }
                   className="w-full h-8 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
                 >
-                  {MYANMAR_FONTS.map((f) => (
+                  {targetFontOptions.map((f) => (
                     <option key={f.id} value={f.id}>
                       {f.label}
                     </option>
                   ))}
+                  {!targetFontOptions.some((f) => f.id === selectedRegion.style.fontFamily) && (
+                    <option value={selectedRegion.style.fontFamily}>
+                      {selectedRegion.style.fontFamily} (Current)
+                    </option>
+                  )}
                 </select>
               </div>
 
@@ -1436,12 +1471,12 @@ export const RightInspector: React.FC = () => {
 
                 <div>
                   <div className="flex justify-between text-[11px] studio-muted mb-1">
-                    <span>Myanmar Line Height</span>
+                    <span>Line Height</span>
                     <span className="font-mono">{selectedRegion.style.lineHeight.toFixed(2)}</span>
                   </div>
                   <input
                     type="range"
-                    aria-label="Myanmar line height multiplier"
+                    aria-label="Line height multiplier"
                     min={1.2}
                     max={2.0}
                     step={0.05}

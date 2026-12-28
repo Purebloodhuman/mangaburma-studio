@@ -45,4 +45,58 @@ describe("getRegionQaIssues", () => {
     });
     expect(getRegionQaIssues(fullEnglishSentence, true).some((i) => i.code === "untranslated")).toBe(true);
   });
+
+  it("validates English, Japanese, and Chinese target languages cleanly", () => {
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "お前は誰だ？", burmeseText: "Who are you?" }),
+        false,
+        "en"
+      )
+    ).toEqual([]);
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "Who are you?", burmeseText: "お前は誰だ？" }),
+        false,
+        "ja"
+      )
+    ).toEqual([]);
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "Who are you?", burmeseText: "你是谁？" }),
+        false,
+        "zh-Hans"
+      )
+    ).toEqual([]);
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "Who are you?", burmeseText: "你是誰？" }),
+        false,
+        "zh-Hant"
+      )
+    ).toEqual([]);
+
+    // Foreign script leaks are caught for each target language
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "မင်းဘယ်သူလဲ", burmeseText: "Who ဘယ်သူလဲ?" }),
+        false,
+        "en"
+      ).some((i) => i.code === "script_leak")
+    ).toBe(true);
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "Who are you?", burmeseText: "你是の谁？" }),
+        false,
+        "zh-Hans"
+      ).some((i) => i.code === "script_leak")
+    ).toBe(true);
+    expect(
+      getRegionQaIssues(
+        makeRegion({ englishText: "Who are you?", burmeseText: "お前 မင်း だ？" }),
+        false,
+        "ja"
+      ).some((i) => i.code === "script_leak")
+    ).toBe(true);
+  });
 });

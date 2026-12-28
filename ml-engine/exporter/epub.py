@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.languages import get_language_spec
 from core.schemas import ExportConfig
 from exporter.common import prepare_encoded_image, sanitize_stem
 
@@ -25,8 +26,9 @@ def export_epub(
     project_name: str,
 ) -> dict[str, Any]:
     """Build a valid EPUB 3.0 Fixed-Layout (pre-paginated) manga/comic package."""
+    spec = get_language_spec(config.targetLanguage, default="my")
     title = (config.title or project_name or "Manga Chapter").strip()
-    stem = sanitize_stem(config.outputFilename or f"{title}_MM")
+    stem = sanitize_stem(config.outputFilename or f"{title}_{spec.export_suffix}")
     if not stem.lower().endswith(".epub"):
         stem = f"{stem}.epub"
     epub_path = out_dir / stem
@@ -90,8 +92,8 @@ def export_epub(
         '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
         f'    <dc:identifier id="bookid">{book_id}</dc:identifier>\n'
         f'    <dc:title>{escaped_title}</dc:title>\n'
-        '    <dc:language>my</dc:language>\n'
-        '    <dc:creator>MangaBurma Studio</dc:creator>\n'
+        f'    <dc:language>{spec.iso639_1}</dc:language>\n'
+        '    <dc:creator>Mango Studio</dc:creator>\n'
         f'    <meta property="dcterms:modified">{modified}</meta>\n'
         '    <meta property="rendition:layout">pre-paginated</meta>\n'
         '    <meta property="rendition:orientation">auto</meta>\n'
@@ -109,7 +111,7 @@ def export_epub(
     nav_xhtml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE html>\n'
-        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="my">\n'
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="{spec.iso639_1}">\n'
         '  <head><meta charset="utf-8"/><title>Contents</title></head>\n'
         '  <body>\n'
         '    <nav epub:type="toc" id="toc">\n'

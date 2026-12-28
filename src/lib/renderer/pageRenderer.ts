@@ -1,5 +1,6 @@
+import { getCanvasFallbackStack } from "@/lib/languages";
 import { wrapBurmeseTextBalanced, wrapBurmeseTextOval } from "@/lib/myanmar/segmenter";
-import type { BoundingBox, TextRegion, TextStyle } from "@/types";
+import type { BoundingBox, LanguageCode, TextRegion, TextStyle } from "@/types";
 
 export interface FittedTextLayout {
   fontSize: number;
@@ -10,10 +11,15 @@ export interface FittedTextLayout {
   lastDescent: number;
 }
 
-export function buildCanvasFont(style: TextStyle, fontSize: number): string {
+export function buildCanvasFont(
+  style: TextStyle,
+  fontSize: number,
+  targetLang: LanguageCode = "my"
+): string {
   const weight = style.bold ? "700" : "400";
   const slant = style.italic ? "italic" : "normal";
-  const family = `"${style.fontFamily}", "Noto Sans Myanmar", "Padauk", sans-serif`;
+  const fallback = getCanvasFallbackStack(targetLang);
+  const family = `"${style.fontFamily}", ${fallback}`;
   return `${slant} ${weight} ${fontSize}px ${family}`;
 }
 
@@ -34,7 +40,8 @@ export function layoutRegionText(
   style: TextStyle,
   regionType: TextRegion["regionType"] = "bubble",
   pageWidth?: number,
-  pageBaseFontSize?: number
+  pageBaseFontSize?: number,
+  targetLang: LanguageCode = "my"
 ): FittedTextLayout {
   const basePad = Math.max(2, style.padding ?? 6);
   const fitMode = style.fitMode ?? "balanced";
@@ -142,16 +149,16 @@ export function layoutRegionText(
   const useOvalWrap =
     regionType === "bubble" && style.align === "center" && Math.abs(style.rotation || 0) <= 45;
 
-  const cacheKey = `${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|F${fitMode}|${lineRatio.toFixed(2)}|S${(style.strokeWidth || 0).toFixed(1)}`;
+  const cacheKey = `${targetLang}|${text}|${innerW}x${innerH}|${regionType}|${useOvalWrap ? "O" : "R"}|${maxByType}|${style.fontFamily}|${style.bold ? 1 : 0}${style.italic ? 1 : 0}|${style.autoFit ? "A" : style.fontSize}|F${fitMode}|${lineRatio.toFixed(2)}|S${(style.strokeWidth || 0).toFixed(1)}`;
   const cached = layoutCache.get(cacheKey);
   if (cached) {
     return cached;
   }
 
   const measureAt = (size: number): FittedTextLayout => {
-    ctx.font = buildCanvasFont(style, size);
+    ctx.font = buildCanvasFont(style, size, targetLang);
     const wrapFn = useOvalWrap ? wrapBurmeseTextOval : wrapBurmeseTextBalanced;
-    const lines = wrapFn(text, innerW, (s) => ctx.measureText(s).width);
+    const lines = wrapFn(text, innerW, (s) => ctx.measureText(s).width, targetLang);
 
     const prevBaseline = ctx.textBaseline;
     ctx.textBaseline = "middle";
@@ -261,7 +268,8 @@ export function layoutRegionText(
 export function computePageDialogueFontSize(
   ctx: CanvasRenderingContext2D,
   regions: TextRegion[],
-  pageWidth?: number
+  pageWidth?: number,
+  targetLang: LanguageCode = "my"
 ): number | undefined {
   const candidates = regions.filter(
     (r) =>
@@ -269,7 +277,7 @@ export function computePageDialogueFontSize(
       r.style.autoFit &&
       (r.regionType === "bubble" || r.regionType === "floating") &&
       Math.abs(r.style.rotation || 0) <= 45 &&
-      (r.burmeseText || "").trim().length >= 8
+      (r.burmeseText || "").trim().length >= (targetLang === "en" || targetLang === "my" ? 8 : 3)
   );
   if (candidates.length < 2) return undefined;
 
@@ -277,7 +285,7 @@ export function computePageDialogueFontSize(
   // Cache page dialogue base size by region box/length/font signature so typing in 1 bubble
   // doesn't re-search every other bubble on every keystroke!
   const cacheKey =
-    `${refW}|` +
+    `${targetLang}|${refW}|` +
     candidates
       .map(
         (r) =>
@@ -296,7 +304,9 @@ export function computePageDialogueFontSize(
       reg.box,
       reg.style,
       reg.regionType,
-      pageWidth
+      pageWidth,
+      undefined,
+      targetLang
     );
     sizes.push(layout.fontSize);
   }
@@ -323,7 +333,8 @@ export function drawTextRegion(
   ctx: CanvasRenderingContext2D,
   region: TextRegion,
   pageWidth?: number,
-  pageBaseFontSize?: number
+  pageBaseFontSize?: number,
+  targetLang: LanguageCode = "my"
 ): void {
   if (region.deleted) return;
   const text = (region.burmeseText || "").trim();
@@ -371,9 +382,10 @@ export function drawTextRegion(
     style,
     region.regionType,
     pageWidth,
-    pageBaseFontSize
+    pageBaseFontSize,
+    targetLang
   );
-  ctx.font = buildCanvasFont(style, layout.fontSize);
+  ctx.font = buildCanvasFont(style, layout.fontSize, targetLang);
   ctx.textBaseline = "middle";
   ctx.textAlign = style.align;
 
@@ -436,7 +448,8 @@ let measureCanvasCtx: CanvasRenderingContext2D | null | undefined;
 export function measureRegionDisplayFontSize(
   region: TextRegion,
   pageWidth?: number,
-  pageRegions?: TextRegion[]
+  pageRegions?: TextRegion[],
+  targetLang: LanguageCode = "my"
 ): number {
   const text = (region.burmeseText || "").trim();
   if (!region.style.autoFit || !text) {
@@ -465,7 +478,7 @@ export function measureRegionDisplayFontSize(
 
   const pageBaseFontSize =
     (style.fitMode ?? "balanced") !== "max" && pageRegions
-      ? computePageDialogueFontSize(ctx, pageRegions, pageWidth)
+      ? computePageDialogueFontSize(ctx, pageRegions, pageWidth, targetLang)
       : undefined;
 
   return layoutRegionText(
@@ -475,19 +488,22 @@ export function measureRegionDisplayFontSize(
     style,
     region.regionType,
     pageWidth,
-    pageBaseFontSize
+    pageBaseFontSize,
+    targetLang
   ).fontSize;
 }
 
 export async function ensureFontsLoaded(): Promise<void> {
   if (typeof document !== "undefined" && document.fonts) {
     await document.fonts.ready;
-    // Warm up Myanmar fonts so first export never misses glyph outlines
+    // Warm up bundled Myanmar & UI/English display fonts so first export never misses glyph outlines
     await Promise.allSettled([
       document.fonts.load('400 18px "Noto Sans Myanmar"', "မင်္ဂလာပါ"),
       document.fonts.load('700 18px "Noto Sans Myanmar"', "မင်္ဂလာပါ"),
       document.fonts.load('400 18px "Padauk"', "မင်္ဂလာပါ"),
       document.fonts.load('400 18px "Noto Serif Myanmar"', "မင်္ဂလာပါ"),
+      document.fonts.load('400 18px "Space Grotesk"', "Hello!"),
+      document.fonts.load('700 18px "Archivo"', "BOOM!"),
     ]);
   }
 }
@@ -515,7 +531,8 @@ export async function renderPageToBlob(
   regions: TextRegion[],
   mimeType: "image/png" | "image/jpeg" | "image/webp" = "image/png",
   quality = 0.94,
-  maxWidth?: number | null
+  maxWidth?: number | null,
+  targetLang: LanguageCode = "my"
 ): Promise<Blob> {
   await ensureFontsLoaded();
 
@@ -562,10 +579,10 @@ export async function renderPageToBlob(
     if (scale !== 1) {
       ctx.scale(scale, scale);
     }
-    const pageBaseFontSize = computePageDialogueFontSize(ctx, regions, logicalW);
+    const pageBaseFontSize = computePageDialogueFontSize(ctx, regions, logicalW, targetLang);
     for (const reg of regions) {
       if (!reg.deleted) {
-        drawTextRegion(ctx, reg, logicalW, pageBaseFontSize);
+        drawTextRegion(ctx, reg, logicalW, pageBaseFontSize, targetLang);
       }
     }
     ctx.restore();

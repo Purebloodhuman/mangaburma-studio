@@ -49,9 +49,16 @@ class CodexCLITranslator(BaseTranslator):
                     tone=tone,
                     glossary=glossary,
                     keep_names_in_english=config.keepNamesInEnglish,
+                    source_lang=config.sourceLanguage,
+                    target_lang=config.targetLanguage,
                 )
                 + "\n\n"
-                + build_translation_user_prompt(items, context_summary=context_summary)
+                + build_translation_user_prompt(
+                    items,
+                    context_summary=context_summary,
+                    source_lang=config.sourceLanguage,
+                    target_lang=config.targetLanguage,
+                )
             )
 
             args = [
@@ -115,7 +122,9 @@ class CodexCLITranslator(BaseTranslator):
             raw = out_file.read_text(encoding="utf-8") if out_file.exists() else res.stdout
             if not raw.strip():
                 raw = res.stdout
-            return parse_translation_response(raw, [it.id for it in items])
+            return parse_translation_response(
+                raw, [it.id for it in items], target_lang=config.targetLanguage
+            )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

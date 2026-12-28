@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   containsMyanmar,
   segmentBurmeseTokens,
+  segmentMangaTokens,
   splitMyanmarSyllables,
   wrapBurmeseTextBalanced,
   wrapBurmeseTextOval,
@@ -48,6 +49,36 @@ describe("Myanmar syllable segmentation & balanced wrapping", () => {
     expect(lines.join(" ").replace(/\s+/g, "")).toBe(sentence.replace(/\s+/g, ""));
     for (const ln of lines) {
       expect(measure(ln)).toBeLessThanOrEqual(270);
+    }
+  });
+
+  it("applies CJK kinsoku punctuation rules for Japanese and Chinese", () => {
+    const jaTokens = segmentMangaTokens("「本当に大丈夫なのか？」", "ja");
+    expect(jaTokens[0].startsWith("「")).toBe(true);
+    expect(jaTokens[0]).toBe("「本");
+    expect(jaTokens[jaTokens.length - 1]).toContain("？」");
+    expect(jaTokens.join("")).toBe("「本当に大丈夫なのか？」");
+
+    const zhLines = wrapBurmeseTextBalanced(
+      "这件事绝对没问题！我们一起出发吧。",
+      90,
+      (s) => s.length * 14,
+      "zh-Hans"
+    );
+    expect(zhLines.length).toBeGreaterThan(1);
+    for (const ln of zhLines) {
+      expect(/^[。！，、？]/.test(ln)).toBe(false);
+    }
+  });
+
+  it("wraps English dialogue cleanly at word boundaries without exceeding maxWidth", () => {
+    const text = "Wait a second! Don't tell me he already figured out the truth?!";
+    const measure = (s: string) => s.length * 8;
+    const lines = wrapBurmeseTextBalanced(text, 160, measure, "en");
+    expect(lines.length).toBeGreaterThan(2);
+    expect(lines.join(" ")).toBe(text);
+    for (const ln of lines) {
+      expect(measure(ln)).toBeLessThanOrEqual(160);
     }
   });
 });

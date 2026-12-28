@@ -6,14 +6,107 @@
  * pre-base vowels ေ, asat ်) across lines and breaks glyph shaping.
  */
 
+import type { LanguageCode } from "@/types";
+
 const MYANMAR_CHAR_RE = /[\u1000-\u109F\uAA60-\uAA7F\uA9E0-\uA9FF]/;
 const VIRAMA = "\u1039";
 const ASAT = "\u103A";
 const MYANMAR_CONSONANT_RE = /[\u1000-\u1021\u1023-\u1027\u1029\u102A\u103F\u104E]/;
 const MYANMAR_DEPENDENT_RE = /[\u102B-\u103E\u1056-\u1059\u105E-\u1060\u1062-\u1064\u1067-\u106D\u1071-\u1074\u1082-\u108D\u108F\u109A-\u109D]/;
+const CJK_TRAILING_PUNCT_RE = /^[。、，．！？…」』）】》・ー～…!?.,;:)\]”’"っゃゅょッャュョぁぃぅぇぉァィゥェォ]+$/;
+const CJK_OPENING_PUNCT_RE = /^[「『（【《(\[“‘"]+$/;
 
 export function containsMyanmar(text: string): boolean {
   return MYANMAR_CHAR_RE.test(text);
+}
+
+/**
+ * Language-aware tokenizer for speech-bubble line wrapping:
+ * - Burmese ("my"): Myanmar syllable segmentation (never splits virama/medials/vowels)
+ * - Japanese / Chinese ("ja", "zh-Hans", "zh-Hant"): CJK grapheme tokens with kinsoku rules
+ * - English ("en"): word-level tokens keeping attached punctuation intact
+ */
+export function segmentMangaTokens(
+  text: string,
+  targetLang: LanguageCode = "my"
+): string[] {
+  const normalized = text.normalize("NFC");
+  if (!normalized) return [];
+
+  if (targetLang === "my") {
+    return segmentBurmeseTokens(normalized);
+  }
+
+  if (targetLang === "en") {
+    const parts = normalized.match(/\S+|\s+/g) || [normalized];
+    const merged: string[] = [];
+    for (const part of parts) {
+      if (merged.length > 0 && /^[!?.,;:)\]”’"…]+$/.test(part)) {
+        merged[merged.length - 1] += part;
+      } else {
+        merged.push(part);
+      }
+    }
+    return merged;
+  }
+
+  // Japanese & Chinese: keep ASCII/number runs together, apply kinsoku shori rules
+  const rawUnits: string[] = [];
+  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+    try {
+      const seg = new Intl.Segmenter(targetLang, { granularity: "grapheme" });
+      for (const s of seg.segment(normalized)) {
+        rawUnits.push(s.segment);
+      }
+    } catch {
+      rawUnits.push(...Array.from(normalized));
+    }
+  } else {
+    rawUnits.push(...Array.from(normalized));
+  }
+
+  const grouped: string[] = [];
+  let i = 0;
+  while (i < rawUnits.length) {
+    const ch = rawUnits[i];
+    if (/^[A-Za-z0-9]$/.test(ch)) {
+      let word = ch;
+      i += 1;
+      while (i < rawUnits.length && /^[A-Za-z0-9'\-]$/.test(rawUnits[i])) {
+        word += rawUnits[i];
+        i += 1;
+      }
+      grouped.push(word);
+      continue;
+    }
+    grouped.push(ch);
+    i += 1;
+  }
+
+  // Apply kinsoku rules: attach closing punctuation to previous token, opening punctuation to next
+  const out: string[] = [];
+  let pendingPrefix = "";
+  for (const tok of grouped) {
+    if (CJK_OPENING_PUNCT_RE.test(tok)) {
+      pendingPrefix += tok;
+      continue;
+    }
+    if (pendingPrefix) {
+      out.push(pendingPrefix + tok);
+      pendingPrefix = "";
+      continue;
+    }
+    if (out.length > 0 && CJK_TRAILING_PUNCT_RE.test(tok)) {
+      out[out.length - 1] += tok;
+      continue;
+    }
+    out.push(tok);
+  }
+  if (pendingPrefix) {
+    if (out.length > 0) out[out.length - 1] += pendingPrefix;
+    else out.push(pendingPrefix);
+  }
+  return out;
 }
 
 /**
@@ -120,7 +213,8 @@ export function splitMyanmarSyllables(text: string): string[] {
 export function wrapBurmeseTextBalanced(
   text: string,
   maxWidth: number,
-  measureWidth: (s: string) => number
+  measureWidth: (s: string) => number,
+  targetLang: LanguageCode = "my"
 ): string[] {
   const safeMax = Math.max(24, maxWidth);
   const paragraphs = text.normalize("NFC").split(/\r?\n/);
@@ -138,7 +232,7 @@ export function wrapBurmeseTextBalanced(
       continue;
     }
 
-    const tokens = segmentBurmeseTokens(trimmed);
+    const tokens = segmentMangaTokens(trimmed, targetLang);
     const greedyLines = greedyWrap(tokens, safeMax, measureWidth);
 
     if (greedyLines.length <= 1) {
@@ -170,9 +264,10 @@ export function wrapBurmeseTextBalanced(
 export function wrapBurmeseTextOval(
   text: string,
   maxWidth: number,
-  measureWidth: (s: string) => number
+  measureWidth: (s: string) => number,
+  targetLang: LanguageCode = "my"
 ): string[] {
-  const baseLines = wrapBurmeseTextBalanced(text, maxWidth, measureWidth);
+  const baseLines = wrapBurmeseTextBalanced(text, maxWidth, measureWidth, targetLang);
   if (baseLines.length < 3) {
     return baseLines;
   }
@@ -188,14 +283,14 @@ export function wrapBurmeseTextOval(
       continue;
     }
 
-    const paraBase = wrapBurmeseTextBalanced(trimmed, safeMax, measureWidth);
+    const paraBase = wrapBurmeseTextBalanced(trimmed, safeMax, measureWidth, targetLang);
     const n = paraBase.length;
     if (n < 3) {
       result.push(...paraBase);
       continue;
     }
 
-    const tokens = segmentBurmeseTokens(trimmed);
+    const tokens = segmentMangaTokens(trimmed, targetLang);
     // Build elliptical width factors per line: narrowest at top/bottom, widest across middle
     const buildProfile = (lineCount: number, curvature: number): number[] => {
       const widths: number[] = [];

@@ -4,6 +4,7 @@ import {
   ArrowClockwise,
   ArrowLeft,
   ArrowSquareOut,
+  ArrowsLeftRight,
   Export,
   Gauge,
   GearSix,
@@ -16,10 +17,11 @@ import {
   Sun,
   Translate,
 } from "@phosphor-icons/react";
+import { SUPPORTED_LANGUAGES } from "@/lib/languages";
 import { engineApi } from "@/services/api";
 import { isTauriRuntime, pickMangaFilesNative } from "@/services/tauri";
 import { useStudioStore } from "@/stores/useStudioStore";
-import { REASONING_LABELS, type ProviderId, type ReasoningEffort } from "@/types";
+import { REASONING_LABELS, type LanguageCode, type ProviderId, type ReasoningEffort } from "@/types";
 
 export const TopToolbar: React.FC = () => {
   const theme = useStudioStore((s) => s.theme);
@@ -30,6 +32,8 @@ export const TopToolbar: React.FC = () => {
     (s) => s.project?.pages.reduce((acc, p) => (p.excluded ? acc : acc + 1), 0) ?? 0
   );
   const readingDirection = useStudioStore((s) => s.project?.readingDirection ?? "rtl");
+  const sourceLanguage = useStudioStore((s) => s.project?.sourceLanguage ?? "en");
+  const targetLanguage = useStudioStore((s) => s.project?.targetLanguage ?? "my");
   const activePageId = useStudioStore((s) => s.activePageId);
   const providers = useStudioStore((s) => s.providers);
   const localClis = useStudioStore((s) => s.localClis);
@@ -43,6 +47,8 @@ export const TopToolbar: React.FC = () => {
   const closeProject = useStudioStore((s) => s.closeProject);
   const setProjectFromServer = useStudioStore((s) => s.setProjectFromServer);
   const setReadingDirection = useStudioStore((s) => s.setReadingDirection);
+  const setProjectLanguages = useStudioStore((s) => s.setProjectLanguages);
+  const swapProjectLanguages = useStudioStore((s) => s.swapProjectLanguages);
   const setProvider = useStudioStore((s) => s.setProvider);
   const setModelForProvider = useStudioStore((s) => s.setModelForProvider);
   const setEffortForProvider = useStudioStore((s) => s.setEffortForProvider);
@@ -167,6 +173,46 @@ export const TopToolbar: React.FC = () => {
         >
           {readingDirection === "rtl" ? "RTL ←" : "LTR →"}
         </button>
+
+        <div
+          role="group"
+          aria-label="Translation language pair"
+          className="inline-flex items-center gap-0.5 h-8 px-1 rounded-md border border-[var(--color-border)] bg-[var(--color-background)] shrink-0"
+        >
+          <select
+            aria-label="Source language"
+            value={sourceLanguage}
+            onChange={(e) => setProjectLanguages(e.target.value as LanguageCode, targetLanguage)}
+            className="h-6 px-1 rounded bg-transparent text-[11px] font-mono font-semibold cursor-pointer text-[var(--color-foreground)] focus:outline-none"
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <option key={lang.code} value={lang.code}>
+                {lang.shortLabel}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={swapProjectLanguages}
+            title="Swap source and target languages"
+            aria-label="Swap source and target languages"
+            className="p-0.5 rounded studio-muted hover:text-[var(--color-brand-text)] hover:bg-[var(--color-secondary)] cursor-pointer transition-colors shrink-0"
+          >
+            <ArrowsLeftRight size={12} aria-hidden="true" />
+          </button>
+          <select
+            aria-label="Target language"
+            value={targetLanguage}
+            onChange={(e) => setProjectLanguages(sourceLanguage, e.target.value as LanguageCode)}
+            className="h-6 px-1 rounded bg-transparent text-[11px] font-mono font-semibold cursor-pointer text-[var(--color-brand-text)] focus:outline-none"
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <option key={lang.code} value={lang.code}>
+                {lang.shortLabel}
+              </option>
+            ))}
+          </select>
+        </div>
 
         <div className="h-5 w-px bg-[var(--color-border)] mx-0.5 shrink-0" />
 

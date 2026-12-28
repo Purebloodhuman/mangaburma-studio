@@ -40,9 +40,16 @@ class ClaudeCLITranslator(BaseTranslator):
                 tone=tone,
                 glossary=glossary,
                 keep_names_in_english=config.keepNamesInEnglish,
+                source_lang=config.sourceLanguage,
+                target_lang=config.targetLanguage,
             )
             + "\n\n"
-            + build_translation_user_prompt(items, context_summary=context_summary)
+            + build_translation_user_prompt(
+                items,
+                context_summary=context_summary,
+                source_lang=config.sourceLanguage,
+                target_lang=config.targetLanguage,
+            )
         )
 
         schema_str = json.dumps(TRANSLATION_JSON_SCHEMA, separators=(",", ":"))
@@ -94,7 +101,9 @@ class ClaudeCLITranslator(BaseTranslator):
                 )
             raise RuntimeError(f"Claude Code CLI failed (code {res.returncode}): {err_msg}")
 
-        return parse_translation_response(res.stdout, [it.id for it in items])
+        return parse_translation_response(
+            res.stdout, [it.id for it in items], target_lang=config.targetLanguage
+        )
 
     async def test_connection(self, config: TranslatorConfig) -> dict:
         binary = resolve_cli_binary("claude", config.cliPath)

@@ -6,13 +6,14 @@ from typing import Any, Callable, Optional
 import httpx
 
 from core.interfaces import BaseTranslator, TranslatedItem, TranslationItem
+from core.languages import get_language_spec
 from core.schemas import GlossaryEntry, TranslationTone, TranslatorConfig
 from llm.base import (
     _extract_json_object,
     build_manga_system_prompt,
     build_translation_user_prompt,
     find_translation_quality_issues,
-    normalize_myanmar_unicode,
+    normalize_translated_text,
     parse_translation_response,
 )
 from llm.retry import (
@@ -58,12 +59,21 @@ class GeminiTranslator(BaseTranslator):
         if model.startswith("models/"):
             model = model[len("models/") :]
 
+        src_spec = get_language_spec(config.sourceLanguage, default="en")
+        tgt_spec = get_language_spec(config.targetLanguage, default="my")
         system_prompt = build_manga_system_prompt(
             tone=tone,
             glossary=glossary,
             keep_names_in_english=config.keepNamesInEnglish,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
         )
-        user_prompt = build_translation_user_prompt(items, context_summary=context_summary)
+        user_prompt = build_translation_user_prompt(
+            items,
+            context_summary=context_summary,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
+        )
 
         gen_config: dict[str, Any] = {
             "temperature": 0.3,
@@ -77,9 +87,9 @@ class GeminiTranslator(BaseTranslator):
                             "type": "OBJECT",
                             "properties": {
                                 "id": {"type": "STRING"},
-                                "burmese": {"type": "STRING"},
+                                "translated": {"type": "STRING"},
                             },
-                            "required": ["id", "burmese"],
+                            "required": ["id", "translated"],
                         },
                     },
                     "summary": {"type": "STRING"},
@@ -168,7 +178,9 @@ class GeminiTranslator(BaseTranslator):
 
             raw_text = self._extract_text(data)
             try:
-                parsed_items, summary = parse_translation_response(raw_text, expected_ids)
+                parsed_items, summary = parse_translation_response(
+                    raw_text, expected_ids, target_lang=tgt_spec.code
+                )
             except ValueError as parse_err:
                 if attempt_num <= max(1, config.maxRetries):
                     raise RetryableAPIError(
@@ -183,7 +195,7 @@ class GeminiTranslator(BaseTranslator):
             if missing and attempt_num == 1 and config.maxRetries >= 1:
                 state["correction_hint"] = (
                     f"You omitted translations for region id(s): {', '.join(missing)}. "
-                    "Return a complete Burmese translation for EVERY region id."
+                    f"Return a complete {tgt_spec.name} translation for EVERY region id."
                 )
                 raise RetryableAPIError(
                     502,
@@ -191,13 +203,18 @@ class GeminiTranslator(BaseTranslator):
                     retry_after_sec=1.5,
                 )
 
-            # Catch foreign-script leaks (Thai/Lao/Ethiopic/Georgian/CJK) or lazy TN truncations
-            quality_issues = find_translation_quality_issues(items, parsed_items)
+            # Catch foreign-script leaks or lazy truncations
+            quality_issues = find_translation_quality_issues(
+                items,
+                parsed_items,
+                source_lang=src_spec.code,
+                target_lang=tgt_spec.code,
+            )
             if quality_issues and state["quality_retries"] < 2 and attempt_num <= config.maxRetries:
                 state["quality_retries"] += 1
                 bullet_list = "\n".join(f"- {rid}: {desc}" for rid, desc in quality_issues[:6])
                 state["correction_hint"] = (
-                    "Fix these defects and rewrite ONLY in pure Myanmar Unicode (zero Thai/Lao/Ethiopic/Georgian/CJK characters, and never truncate long notes with '...'):\n"
+                    f"Fix these defects and rewrite ONLY in natural {tgt_spec.name} (no leaked foreign characters, and never truncate long notes with '...'):\n"
                     + bullet_list
                 )
                 raise RetryableAPIError(
@@ -230,10 +247,14 @@ class GeminiTranslator(BaseTranslator):
             model = model[len("models/") :]
 
         b64 = base64.b64encode(image_png_bytes).decode("ascii")
+        src_spec = get_language_spec(config.sourceLanguage, default="en")
+        tgt_spec = get_language_spec(config.targetLanguage, default="my")
         system_prompt = build_manga_system_prompt(
             tone=tone,
             glossary=glossary,
             keep_names_in_english=config.keepNamesInEnglish,
+            source_lang=src_spec.code,
+            target_lang=tgt_spec.code,
         )
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -243,9 +264,9 @@ class GeminiTranslator(BaseTranslator):
                     "parts": [
                         {
                             "text": (
-                                "Read the exact English manga text inside this cropped speech bubble and translate it "
-                                "into natural Burmese (Myanmar Unicode). Return JSON only: "
-                                "{\"english\": \"...\", \"burmese\": \"...\"}"
+                                f"Read the exact {src_spec.name} manga text inside this cropped speech bubble and translate it "
+                                f"into natural {tgt_spec.name} ({tgt_spec.native}). Return JSON only: "
+                                "{\"source\": \"...\", \"translated\": \"...\"}"
                             )
                         },
                         {"inlineData": {"mimeType": "image/png", "data": b64}},
@@ -268,9 +289,9 @@ class GeminiTranslator(BaseTranslator):
         parsed = _extract_json_object(raw_text)
         if not isinstance(parsed, dict):
             raise RuntimeError("Gemini Vision did not return a JSON object")
-        return str(parsed.get("english", "")).strip(), normalize_myanmar_unicode(
-            str(parsed.get("burmese", ""))
-        )
+        src_text = str(parsed.get("source") or parsed.get("english") or "").strip()
+        tgt_text = str(parsed.get("translated") or parsed.get("burmese") or "")
+        return src_text, normalize_translated_text(tgt_text, target_lang=tgt_spec.code)
 
     async def test_connection(self, config: TranslatorConfig) -> dict:
         if not config.apiKey:

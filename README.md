@@ -1,34 +1,41 @@
-# MangaBurma Studio
+# Mango Studio
 
-**English → Burmese (Myanmar Unicode) Manga Translator & Typesetting Desktop Studio** built with **Tauri v2 (React 19 + TypeScript + Rust)** and a bundled local **Python FastAPI + ONNX Runtime** vision, cleaning, and export engine.
+**Multi-Language Both-Way Manga Translator & Typesetting Desktop Studio** built with **Tauri v2 (React 19 + TypeScript + Rust)** and a bundled local **Python FastAPI + ONNX Runtime** vision, cleaning, and export engine.
+
+Translate **any-to-any (both ways)** across 5 languages with zero login:
+**English (`EN`)** ⇄ **Burmese (`MY`)** ⇄ **Japanese (`JA`)** ⇄ **Chinese Simplified (`ZH-S`)** ⇄ **Chinese Traditional (`ZH-T`)**
 
 ## Download (Windows & macOS)
 Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
-- **Windows Installer:** `MangaBurma.Studio_0.2.4_x64-setup.exe`
-- **Windows Portable (No Install):** `MangaBurma-Studio-v0.2.4-windows-x64-portable.zip` (unzip & run)
-- **macOS (Apple Silicon):** `MangaBurma.Studio_0.2.4_aarch64.dmg`
+- **Windows Installer:** `MangaBurma.Studio_0.3.0_x64-setup.exe`
+- **Windows Portable (No Install):** `MangaBurma-Studio-v0.3.0-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `MangaBurma.Studio_0.3.0_aarch64.dmg`
 
-> Once installed (`v0.2.0+`), future releases download, verify via signed manifest, install, and restart automatically with the **1-click in-app auto-updater**.
+> **Seamless Upgrade:** Formerly **MangaBurma Studio** — internal installer filenames, app ID, and local data directory are intentionally preserved so `v0.2.x` users receive **1-click in-app auto-updates** and keep all saved chapters & API keys. Releases stay hidden as drafts until all installers and `latest.json` finish building.
 
-## Highlights (v0.2.4)
-- **Local-First & Multi-Chapter Batch Queue:** Upload manga images, folders, or ZIP/CBZ chapters with automatic local workspace saving (`project.json`, `originals/`, `cleaned/`, `masks/`), chapter search & `All`/`Untranslated` filtering, and a **Multi-Chapter Batch Queue** supporting drag-and-drop ZIP/CBZ queuing, reorder (`↑`/`↓`), cover-page skipping, retry failed chapters, overall progress bar, and optional **Auto-Export** on completion.
-- **Signed 1-Click In-App Auto-Updater:** Checks GitHub Releases automatically on Home and in the Editor, and downloads, verifies, installs, and restarts in one click.
-- **Hybrid Local Vision + Cloud APIs + Local CLI Agents:**
-  - **Local ONNX Pipeline:** High-recall English-tuned RapidOCR (`en_PP-OCRv3`, `1280px` detector limit & `0.42` threshold to catch tiny bubbles like `"IT..."`), vertical margin & two-column double-bubble splitting, automatic full bubble-interior expansion, dark/inverted speech bubble auto-styling, 3-mode Text Detection Scope (`Dialogue Only`, `Dialogue + Margins`, `All + SFX & Signs`), cover/page exclusion, 1–3× parallel page workers (configurable in the dedicated **Pipeline** settings tab), and DirectML GPU acceleration on Windows.
-  - **Rolling Chapter Context:** Maintains a 5-page rolling scene & pronoun summary across `Translate All` so Burmese pronouns (`ငါ/မင်း`, `ကျွန်တော်/ခင်ဗျား`) and speaker register stay consistent chapter-wide.
-  - **Cloud API Providers (BYOK):** Google Gemini, OpenAI, Anthropic Claude, OpenRouter, and Custom OpenAI-Compatible (Ollama / LM Studio) with native OS Keychain / Windows Credential Manager storage, API key show/hide toggle, and smart `429`/5xx/safety-fallback retries.
-  - **Local CLI Agents (No API Key):** Reuse locally signed-in **Antigravity CLI (`agy`)**, **Codex CLI (`codex`)**, or **Claude Code (`claude`)** with visual context, automatic local crop OCR fallback for manually drawn boxes, model selection, and reasoning effort controls.
-- **Burmese (Myanmar Unicode) Typesetting & Proofreading Studio:**
-  - Bundled offline Myanmar fonts (`Noto Sans Myanmar`, `Padauk`, `Noto Serif Myanmar`), **dynamic per-line Myanmar glyph clearance & two-pass stroke-then-fill rendering** (prevents `ြ`/`ရ`/`ီ`/`ု`/`ူ`/`ှ` vertical collisions and outline slicing), 1-click Burmese Style Presets (`Dialogue`, `Shout`, `Narration`, `Whisper`, `Dark Bubble`, `SFX Halo`) with active preset highlighting, buffered `x/y/w/h` inputs, and 1-click **Split / Merge Boxes**.
-  - Syllable-aware, **oval speech-bubble Burmese line wrapping** + 4-level **Bubble Fill (`Compact` / `Default` / `Large` / `Max Fill`)** auto-fit sizing (with live `Auto · XXpx` badge and fill-only Page/Chapter apply) with 1:1 WYSIWYG preview-to-export parity.
-  - **Keep Character Names in English** toggle, **Shared Series Glossaries**, chapter-wide **Find & Replace (`Ctrl+H`)** with live chapter match count & `Prev`/`Next` cross-page stepping (`Enter`/`Shift+Enter`), compact click-to-edit OCR cards, QA issue flagging (`Issues Only` / `Next Issue`, auto-pinning selected clean bubbles & highlighting error boxes on canvas), and two-way canvas ↔ inspector scroll sync.
-- **Desktop Studio Ergonomics, Manual Clean Up & Accessibility:**
-  - Responsive toolbar (`1024px+`), collapsible sidebars + drag-resizable Inspector (`280–520px`, persisted), **Zen Canvas (`Ctrl + \`)**, 8-handle box resizing (`N/S/E/W` + corners) with window-tracked drags & `Esc` cancel, and zoom-friendly Split Compare handle.
-  - Precision **Clean Up Brush & Rect** tool (`White`, `Match BG`, `Inpaint`, `Restore` / hold `Alt`) with dual-ring high-contrast brush cursor, **Re-Clean Box** (`R`), **Restore Art**, and 20-step coalesced Undo/Redo.
-  - High-contrast **Dark Inkroom** & **Light Paper** themes (WCAG AA), stacked hover-pausable toasts, inline two-step confirmations before destructive deletes, modal focus trapping, smooth two-finger pinch-to-zoom, persistent zoom across pages, floating `?` Keyboard Shortcuts cheat sheet, and layout-independent shortcuts (English & Myanmar Unicode keyboards).
-- **1-Click Export Presets & 5 Formats (Parallel Rendering + Saved Settings):**
-  - **Presets:** `Telegram / Social` (1600px WebP ZIP), `Reader CBZ` (1800px JPG + `ComicInfo.xml`), `Full 4K Archive` (lossless PNG ZIP), `Webtoon Strip` (1200px auto-sliced JPG) — last-used preset, resolution, and folder are remembered automatically, with translated/skipped page counts, untranslated warning banner, progress bar, and pinned `Export Complete` banner.
-  - **Formats:** PNG / JPG / WebP (page, folder, ZIP), CBZ (`ComicInfo.xml` with `LanguageISO=my`), margin-free PDF, Fixed-Layout EPUB 3, and Long Vertical Webtoon Strip.
+## Highlights (v0.3.0)
+- **Both-Way Multi-Language Support (20 Language Pairs):**
+  - Pick any **Source ⇄ Target** pair across **English**, **Burmese (Myanmar Unicode)**, **Japanese**, **Chinese (Simplified)**, and **Chinese (Traditional)** on Home, in the Editor toolbar, or as your global default in **Settings → Pipeline**.
+  - **Built on an extensible language registry** designed so more languages (Korean, Thai, Spanish, etc.) can be added effortlessly in future releases.
+- **Smart Multi-Script OCR & Vision Pipeline:**
+  - **Local ONNX OCR:** Dedicated `en_PP-OCRv3` for English, bundled `ch_PP-OCRv4` for Chinese (Simplified & Traditional), downloadable **Japanese PP-OCRv3** model in Model Manager, and **automatic Vision OCR** for Burmese source pages (`MY → EN / JA / ZH`).
+  - **Comic Text Detector & Cleaning:** Vertical margin & two-column double-bubble splitting, automatic full bubble-interior expansion, dark/inverted bubble auto-styling, 3-mode Text Detection Scope (`Dialogue Only`, `Dialogue + Margins`, `All + SFX & Signs`), cover/page exclusion, 1–3× parallel page workers, and DirectML GPU acceleration on Windows.
+- **Language-Aware Translation, Context & Providers:**
+  - **Tailored LLM Prompts:** Authentic localization rules for every target language (spoken/literary Burmese pronouns & particles, natural English comic dialogue, Japanese pronouns/敬語, strict Simplified vs Traditional Chinese script enforcement) + 5-page rolling chapter context.
+  - **Cloud API Providers (BYOK):** Google Gemini, OpenAI, Anthropic Claude, OpenRouter, and Custom OpenAI-Compatible (Ollama / LM Studio) with OS Keychain / Windows Credential Manager storage, API key show/hide toggle, and smart `429`/5xx/safety-fallback retries.
+  - **Local CLI Agents (No API Key):** Reuse locally signed-in **Antigravity CLI (`agy`)**, **Codex CLI (`codex`)**, or **Claude Code (`claude`)** with visual context, manual-box local OCR fallback, model selection, and reasoning effort controls.
+- **Multi-Script Typesetting, Bubble Fill & Proofreading Studio:**
+  - **4-Level Bubble Fill (`Compact` / `Default` / `Large` / `Max Fill`):** Independently scale each dialogue box up to the largest font size that fits (with live `Auto · XXpx` badge and fill-only Page/Chapter apply buttons) — keeping 1:1 preview-to-export parity.
+  - **Language-Aware Wrapping & Fonts:** Syllable-safe Myanmar wrapping with dynamic glyph clearance & two-pass stroke-then-fill rendering (zero `ြ`/`ီ`/`ု`/`ူ`/`ှ` cut-offs), CJK kinsoku punctuation wrapping for Japanese & Chinese, balanced word wrapping for English, and per-language font pickers.
+  - **Proofreading Tools:** **Keep Names Original** toggle, **Shared Series Glossaries**, chapter-wide **Find & Replace (`Ctrl+H`)** with live match count & `Prev`/`Next` stepping, language-aware QA script-leak detection (`Issues Only` / `Next Issue`), Quick Style Presets, buffered `x/y/w/h` inputs, and 1-click **Split / Merge Boxes**.
+- **Local-First, Batch Queue & Signed Auto-Updater:**
+  - Automatic local workspace saving (`project.json`, `originals/`, `cleaned/`, `masks/`), chapter search & `All`/`Untranslated` filtering, and a **Multi-Chapter Batch Queue** with drag-and-drop ZIP/CBZ queuing, reorder (`↑`/`↓`), cover skipping, retry failed chapters, and optional **Auto-Export**.
+  - **Safe Windows Auto-Updates:** NSIS pre-install/pre-uninstall hooks, Win32 Job Object (`KILL_ON_JOB_CLOSE`), and graceful sidecar shutdown ensure background processes never lock `.dll` files during updates or uninstalls.
+- **Desktop Studio Ergonomics & Accessibility:**
+  - Responsive toolbar (`1024px+`), collapsible sidebars + drag-resizable Inspector (`280–520px`, persisted), **Zen Canvas (`Ctrl + \`)**, 8-handle box resizing with window-tracked drags & `Esc` cancel, dual-ring Clean Up brush cursor, 20-step Undo/Redo, Dark Inkroom & Light Paper themes (WCAG AA), stacked hover-pausable toasts, inline delete confirmations, modal focus trapping, and layout-independent shortcuts.
+- **1-Click Export Presets & 5 Formats:**
+  - **Presets:** `Telegram / Social`, `Reader CBZ`, `Full 4K Archive`, `Webtoon Strip` — remembers your last preset, resolution, and folder, with dynamic target-language suffixes (`_MM`, `_EN`, `_JA`, `_ZHS`, `_ZHT`).
+  - **Formats:** PNG / JPG / WebP (page, folder, ZIP), CBZ (`ComicInfo.xml` with dynamic `LanguageISO`), margin-free PDF, Fixed-Layout EPUB 3 (dynamic `<dc:language>`), and Long Vertical Webtoon Strip.
 
 ## Keyboard Shortcuts
 - **Navigation:** `PageDown`/`PageUp`, `Alt + ←/→`, or `←/→` (when no box selected)

@@ -431,6 +431,7 @@ class PipelineOrchestrator:
         job: TranslationJob,
         scope: DetectionScope = "bubbles_and_margins",
         emit_stage: bool = True,
+        source_lang: str = "en",
     ) -> tuple[str, list[TextRegion]]:
         orig_path = project_store.resolve_asset_path(project_id, page_original_file)
         img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
@@ -448,7 +449,9 @@ class PipelineOrchestrator:
                     "message": f"Detecting text ({scope.replace('_', ' ')}) on {page_filename}...",
                 }
             )
-        detected = self._detector.detect(img_bgr, ocr_engine=self._ocr, scope=scope)
+        detected = self._detector.detect(
+            img_bgr, ocr_engine=self._ocr, scope=scope, source_lang=source_lang
+        )
         ordered = sort_reading_order(detected, img_w, img_h, direction=reading_direction)
 
         if emit_stage:
@@ -457,13 +460,14 @@ class PipelineOrchestrator:
                     "type": "stage",
                     "pageId": page_id,
                     "stage": "ocr",
-                    "message": f"Reading {len(ordered)} English bubble(s) on {page_filename}...",
+                    "message": f"Reading {len(ordered)} bubble(s) on {page_filename}...",
                 }
             )
 
         cleaned_img = img_bgr.copy()
         pdir = project_store.ensure_dirs(project_id)
         regions: list[TextRegion] = []
+        vision_primary_source = source_lang == "my"
 
         # Pre-compute crop OCR concurrently for regions needing crop recognition (~25-35% faster on dense 4K pages)
         ocr_results: list[tuple[OCRResult, float]] = [
@@ -471,21 +475,22 @@ class PipelineOrchestrator:
             for det in ordered
         ]
         crop_jobs: list[tuple[int, np.ndarray, float]] = []
-        for idx, det in enumerate(ordered):
-            x1 = max(0, int(round(det.box.x)))
-            y1 = max(0, int(round(det.box.y)))
-            x2 = min(img_w, int(round(det.box.x + det.box.w)))
-            y2 = min(img_h, int(round(det.box.y + det.box.h)))
-            if abs(det.rotation) > 45.0 or det.needs_crop_ocr or not det.ocr_text.strip():
-                crop_jobs.append((idx, img_bgr[y1:y2, x1:x2], det.rotation))
+        if not vision_primary_source:
+            for idx, det in enumerate(ordered):
+                x1 = max(0, int(round(det.box.x)))
+                y1 = max(0, int(round(det.box.y)))
+                x2 = min(img_w, int(round(det.box.x + det.box.w)))
+                y2 = min(img_h, int(round(det.box.y + det.box.h)))
+                if abs(det.rotation) > 45.0 or det.needs_crop_ocr or not det.ocr_text.strip():
+                    crop_jobs.append((idx, img_bgr[y1:y2, x1:x2], det.rotation))
 
         if len(crop_jobs) >= 2:
             def _run_crop_ocr(entry: tuple[int, np.ndarray, float]) -> tuple[int, OCRResult, float]:
                 i, crop_img, rot = entry
                 if abs(rot) > 45.0:
-                    res, out_rot = self._ocr.recognize_rotated(crop_img)
+                    res, out_rot = self._ocr.recognize_rotated(crop_img, source_lang=source_lang)
                     return i, res, out_rot
-                return i, self._ocr.recognize(crop_img), rot
+                return i, self._ocr.recognize(crop_img, source_lang=source_lang), rot
 
             with ThreadPoolExecutor(max_workers=min(4, len(crop_jobs))) as pool:
                 for i, res, out_rot in pool.map(_run_crop_ocr, crop_jobs):
@@ -493,10 +498,10 @@ class PipelineOrchestrator:
         elif len(crop_jobs) == 1:
             i, crop_img, rot = crop_jobs[0]
             if abs(rot) > 45.0:
-                res, out_rot = self._ocr.recognize_rotated(crop_img)
+                res, out_rot = self._ocr.recognize_rotated(crop_img, source_lang=source_lang)
                 ocr_results[i] = (res, out_rot)
             else:
-                ocr_results[i] = (self._ocr.recognize(crop_img), rot)
+                ocr_results[i] = (self._ocr.recognize(crop_img, source_lang=source_lang), rot)
 
         mask_writes: list[tuple[str, np.ndarray]] = []
         for idx, det in enumerate(ordered):
@@ -526,10 +531,19 @@ class PipelineOrchestrator:
             ] = det.mask[:paste_h, :paste_w]
             mask_writes.append((str(mask_path), padded_mask))
 
-            needs_vision = (not ocr_res.text.strip()) or (ocr_res.confidence < 0.72)
+            # RapidOCR does not read Myanmar script, so for Burmese source pages clear
+            # garbled non-Myanmar output and rely on Vision LLM / multimodal page context.
+            if vision_primary_source:
+                if ocr_res.text and not any("\u1000" <= ch <= "\u109f" for ch in ocr_res.text):
+                    ocr_res = OCRResult(text="", confidence=0.0)
+                needs_vision = True
+                should_clean = det.confidence >= 0.45
+            else:
+                needs_vision = (not ocr_res.text.strip()) or (ocr_res.confidence < 0.72)
+                should_clean = bool(ocr_res.text.strip())
 
-            # Never erase artwork/logos for empty-OCR boxes (prevents white blocks on covers/logos)
-            if ocr_res.text.strip():
+            # Never erase artwork/logos for empty-OCR boxes on OCR-primary languages
+            if should_clean:
                 cleaned_img = self._inpainter.inpaint_region(
                     cleaned_img, det.box, mask=det.mask, mode="auto"
                 )
@@ -694,23 +708,34 @@ class PipelineOrchestrator:
             or config.keepNamesInEnglish
             or (series.keepNamesInEnglish if series else False)
         )
-        eff_config = config.model_copy(update={"keepNamesInEnglish": keep_names})
+        eff_config = config.model_copy(
+            update={
+                "keepNamesInEnglish": keep_names,
+                "sourceLanguage": project.sourceLanguage,
+                "targetLanguage": project.targetLanguage,
+            }
+        )
         return merged, eff_config
 
     @staticmethod
     def _should_attach_page_image(
-        regions: list[TextRegion], mode: str = "auto"
+        regions: list[TextRegion],
+        mode: str = "auto",
+        source_lang: str = "en",
     ) -> bool:
         """
         Decide whether to attach a 768px page image for multimodal visual context:
           - 'off':    never attach (fastest text-only mode)
           - 'always': always attach 768px numbered page image
-          - 'auto':   attach whenever any bubble has lower OCR confidence (<0.90),
-                      vision fallback flag, non-bubble type, or very short ambiguous text
+          - 'auto':   always attach for Burmese source (vision-primary OCR), or when
+                      any bubble has lower OCR confidence (<0.90), vision fallback flag,
+                      non-bubble type, or very short ambiguous text
         """
         if mode == "off":
             return False
         if mode == "always":
+            return True
+        if source_lang == "my":
             return True
         for r in regions:
             if r.deleted:
@@ -902,6 +927,7 @@ class PipelineOrchestrator:
                             job,
                             req.translator.detectionScope,
                             False,
+                            project.sourceLanguage,
                         )
                         results[np_page.id] = (cleaned_rel, regs)
                     except asyncio.CancelledError:
@@ -994,6 +1020,7 @@ class PipelineOrchestrator:
                                             job,
                                             req.translator.detectionScope,
                                             True,
+                                            project.sourceLanguage,
                                         )
                                         page.cleanedFile = cleaned_rel
                                         page.regions = regs
@@ -1036,7 +1063,9 @@ class PipelineOrchestrator:
                                 handled_by_vision = await self._maybe_vision_fallback(
                                     project, page, reg, req.translator
                                 )
-                                if not handled_by_vision and reg.englishText.strip():
+                                if not handled_by_vision and (
+                                    reg.englishText.strip() or project.sourceLanguage == "my"
+                                ):
                                     items_to_translate.append((page, reg))
 
                         # Start background vision prefetch for the NEXT chunk right before awaiting the LLM API!
@@ -1087,7 +1116,10 @@ class PipelineOrchestrator:
                                     g_items = [
                                         TranslationItem(
                                             id=r.id,
-                                            english=r.englishText,
+                                            english=(
+                                                r.englishText.strip()
+                                                or "[Read text directly from numbered box in page image]"
+                                            ),
                                             region_type=r.regionType,
                                         )
                                         for _, r in g_pairs
@@ -1120,7 +1152,9 @@ class PipelineOrchestrator:
                                             and req.translator.provider
                                             in ("gemini", "openai", "claude", "openrouter")
                                             and self._should_attach_page_image(
-                                                g_regs_only, eff_config.pageContextMode
+                                                g_regs_only,
+                                                eff_config.pageContextMode,
+                                                project.sourceLanguage,
                                             )
                                         ):
                                             p_jpg = await asyncio.to_thread(
@@ -1141,7 +1175,9 @@ class PipelineOrchestrator:
                                             if not c_regs:
                                                 continue
                                             if self._should_attach_page_image(
-                                                c_regs, eff_config.pageContextMode
+                                                c_regs,
+                                                eff_config.pageContextMode,
+                                                project.sourceLanguage,
                                             ):
                                                 p_jpg = await asyncio.to_thread(
                                                     self._build_page_context_jpeg,
@@ -1227,7 +1263,10 @@ class PipelineOrchestrator:
                             batch_items = [
                                 TranslationItem(
                                     id=reg.id,
-                                    english=reg.englishText,
+                                    english=(
+                                        reg.englishText.strip()
+                                        or "[Read text directly from numbered box in page image]"
+                                    ),
                                     region_type=reg.regionType,
                                 )
                                 for _, reg in items_to_translate
@@ -1263,7 +1302,9 @@ class PipelineOrchestrator:
                                     and req.translator.provider
                                     in ("gemini", "openai", "claude", "openrouter")
                                     and self._should_attach_page_image(
-                                        seq_regs, eff_config.pageContextMode
+                                        seq_regs,
+                                        eff_config.pageContextMode,
+                                        project.sourceLanguage,
                                     )
                                 ):
                                     page_jpg = await asyncio.to_thread(
@@ -1284,7 +1325,9 @@ class PipelineOrchestrator:
                                     if not c_regs:
                                         continue
                                     if self._should_attach_page_image(
-                                        c_regs, eff_config.pageContextMode
+                                        c_regs,
+                                        eff_config.pageContextMode,
+                                        project.sourceLanguage,
                                     ):
                                         p_jpg = await asyncio.to_thread(
                                             self._build_page_context_jpeg,
@@ -1451,7 +1494,7 @@ class PipelineOrchestrator:
         if not region.englishText.strip() or (use_vision_ocr and not vision_ok):
             orig_path = project_store.resolve_asset_path(project.id, page.originalFile)
             img_bgr = await asyncio.to_thread(cv2.imread, str(orig_path), cv2.IMREAD_COLOR)
-            if img_bgr is not None:
+            if img_bgr is not None and project.sourceLanguage != "my":
                 h, w = img_bgr.shape[:2]
                 x1 = max(0, int(round(region.box.x)))
                 y1 = max(0, int(round(region.box.y)))
@@ -1460,16 +1503,20 @@ class PipelineOrchestrator:
                 if x2 > x1 and y2 > y1:
                     crop = img_bgr[y1:y2, x1:x2]
                     if abs(region.style.rotation or 0.0) > 45.0:
-                        ocr_res, _ = await asyncio.to_thread(self._ocr.recognize_rotated, crop)
+                        ocr_res, _ = await asyncio.to_thread(
+                            self._ocr.recognize_rotated, crop, project.sourceLanguage
+                        )
                     else:
-                        ocr_res = await asyncio.to_thread(self._ocr.recognize, crop)
+                        ocr_res = await asyncio.to_thread(
+                            self._ocr.recognize, crop, project.sourceLanguage
+                        )
                     if ocr_res.text.strip():
                         region.englishText = ocr_res.text
                         region.ocrConfidence = ocr_res.confidence
                         region.needsVisionFallback = ocr_res.confidence < 0.72
 
-        if not region.englishText.strip():
-            raise ValueError("Region has no English text to translate.")
+        if not region.englishText.strip() and project.sourceLanguage != "my":
+            raise ValueError("Region has no source text to translate.")
 
         translator = get_translator(config.provider)
         eff_glossary, eff_config = self._resolve_glossary_and_config(project, config)
@@ -1483,7 +1530,10 @@ class PipelineOrchestrator:
             "items": [
                 TranslationItem(
                     id=region.id,
-                    english=region.englishText,
+                    english=(
+                        region.englishText.strip()
+                        or "[Read text directly from numbered box in page image]"
+                    ),
                     region_type=region.regionType,
                 )
             ],

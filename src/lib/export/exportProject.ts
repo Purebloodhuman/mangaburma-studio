@@ -90,7 +90,8 @@ export async function exportProjectHeadless(
   const CONCURRENCY = Math.min(3, totalPages);
   let nextIdx = 0;
   let doneCount = 0;
-  opts.onProgress?.(`Rendering ${totalPages} Burmese page(s) in parallel...`);
+  const targetLang = project.targetLanguage ?? "my";
+  opts.onProgress?.(`Rendering ${totalPages} page(s) in parallel...`);
 
   const worker = async () => {
     while (true) {
@@ -114,7 +115,8 @@ export async function exportProjectHeadless(
         page.regions,
         renderMime,
         renderQuality,
-        targetMaxW
+        targetMaxW,
+        targetLang
       );
       rendered[i] = {
         filename: `${String(i + 1).padStart(3, "0")}.${renderExt}`,
@@ -138,6 +140,7 @@ export async function exportProjectHeadless(
     includeComicInfo: opts.includeComicInfo,
     title: project.name,
     readingDirection: project.readingDirection,
+    targetLanguage: targetLang,
     stripWidthMode: opts.stripWidthMode,
     stripCustomWidth: opts.stripCustomWidth,
     stripGapPx: opts.stripGapPx,
