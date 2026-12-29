@@ -19,7 +19,7 @@ def _now_iso() -> str:
 class SeriesGlossaryStore:
     """
     Persistent local store for reusable Series Glossaries (e.g., 'Detective Conan')
-    shared across multiple chapters under %LOCALAPPDATA%/com.mangaburma.studio/series_glossaries.json.
+    shared across multiple chapters under %LOCALAPPDATA%/com.mango.studio/series_glossaries.json.
     """
 
     def __init__(self, path: Optional[Path] = None) -> None:

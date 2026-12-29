@@ -2,7 +2,8 @@ use keyring::Entry;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
-const SERVICE_NAME: &str = "mangaburma-studio";
+const SERVICE_NAME: &str = "mango-studio";
+const LEGACY_SERVICE_NAME: &str = "mangaburma-studio";
 const KNOWN_PROVIDERS: &[&str] = &["gemini", "openai", "claude", "openrouter", "custom"];
 const MANIFEST_FILE: &str = "saved_key_providers.json";
 
@@ -53,13 +54,25 @@ fn get_api_key_sync(provider: &str) -> Result<Option<String>, String> {
     let entry = Entry::new(SERVICE_NAME, provider).map_err(|e| format!("Keychain error: {e}"))?;
     match entry.get_password() {
         Ok(secret) => Ok(Some(secret)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring::Error::NoEntry) => {
+            // One-time seamless fallback & migration from legacy MangaBurma Studio keychain entry
+            if let Ok(legacy) = Entry::new(LEGACY_SERVICE_NAME, provider) {
+                if let Ok(secret) = legacy.get_password() {
+                    let _ = entry.set_password(&secret);
+                    return Ok(Some(secret));
+                }
+            }
+            Ok(None)
+        }
         Err(e) => Err(format!("Failed to read API key: {e}")),
     }
 }
 
 fn delete_api_key_sync(provider: &str) -> Result<(), String> {
     let entry = Entry::new(SERVICE_NAME, provider).map_err(|e| format!("Keychain error: {e}"))?;
+    if let Ok(legacy) = Entry::new(LEGACY_SERVICE_NAME, provider) {
+        let _ = legacy.delete_credential();
+    }
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("Failed to delete API key: {e}")),
@@ -126,10 +139,8 @@ pub async fn list_saved_key_providers(app: tauri::AppHandle) -> Result<Vec<Strin
         {
             let mut saved = Vec::new();
             for provider in KNOWN_PROVIDERS {
-                if let Ok(entry) = Entry::new(SERVICE_NAME, provider) {
-                    if entry.get_password().is_ok() {
-                        saved.push((*provider).to_string());
-                    }
+                if matches!(get_api_key_sync(provider), Ok(Some(_))) {
+                    saved.push((*provider).to_string());
                 }
             }
             if let Some(dir) = data_dir {
@@ -148,7 +159,7 @@ mod tests {
 
     #[test]
     fn keychain_roundtrip() {
-        let test_provider = "__mangaburma_unit_test__";
+        let test_provider = "__mango_unit_test__";
         let secret = "mb-test-secret-12345";
         save_api_key_sync(test_provider, secret).expect("save_api_key_sync failed");
         let loaded = get_api_key_sync(test_provider).expect("get_api_key_sync failed");

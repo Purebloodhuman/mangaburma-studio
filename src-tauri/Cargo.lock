@@ -2327,8 +2327,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "mangaburma-studio"
-version = "0.3.0"
+name = "mango-studio"
+version = "0.3.1"
 dependencies = [
  "dirs 5.0.1",
  "keyring",

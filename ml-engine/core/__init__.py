@@ -1,1 +1,1 @@
-"""Core package for MangaBurma ML engine."""
+"""Core package for Mango Studio ML engine."""

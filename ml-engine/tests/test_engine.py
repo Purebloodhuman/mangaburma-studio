@@ -299,7 +299,7 @@ def test_live_sidecar_handshake_and_token_auth():
 
     token = "session-secret-token"
     env = os.environ.copy()
-    env["MANGABURMA_TOKEN"] = token
+    env["MANGO_TOKEN"] = token
     ml_dir = str(Path(__file__).resolve().parent.parent)
 
     proc = subprocess.Popen(

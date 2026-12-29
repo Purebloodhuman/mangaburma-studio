@@ -7,13 +7,13 @@ Translate **any-to-any (both ways)** across 5 languages with zero login:
 
 ## Download (Windows & macOS)
 Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
-- **Windows Installer:** `MangaBurma.Studio_0.3.0_x64-setup.exe`
-- **Windows Portable (No Install):** `MangaBurma-Studio-v0.3.0-windows-x64-portable.zip` (unzip & run)
-- **macOS (Apple Silicon):** `MangaBurma.Studio_0.3.0_aarch64.dmg`
+- **Windows Installer:** `Mango.Studio_0.3.1_x64-setup.exe`
+- **Windows Portable (No Install):** `Mango-Studio-v0.3.1-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `Mango.Studio_0.3.1_aarch64.dmg`
 
-> **Seamless Upgrade:** Formerly **MangaBurma Studio** — internal installer filenames, app ID, and local data directory are intentionally preserved so `v0.2.x` users receive **1-click in-app auto-updates** and keep all saved chapters & API keys. Releases stay hidden as drafts until all installers and `latest.json` finish building.
+> **Upgrading from legacy MangaBurma Studio (`v0.2.x`–`v0.3.0`)?** Download & run the `Mango.Studio` installer once — your existing chapters, glossaries, API keys, and settings migrate automatically on first launch (you can then uninstall the old MangaBurma Studio entry). All future Mango Studio releases update in 1 click inside the app, and releases stay hidden as drafts until all installers and `latest.json` finish building.
 
-## Highlights (v0.3.0)
+## Highlights (v0.3.1)
 - **Both-Way Multi-Language Support (20 Language Pairs):**
   - Pick any **Source ⇄ Target** pair across **English**, **Burmese (Myanmar Unicode)**, **Japanese**, **Chinese (Simplified)**, and **Chinese (Traditional)** on Home, in the Editor toolbar, or as your global default in **Settings → Pipeline**.
   - **Built on an extensible language registry** designed so more languages (Korean, Thai, Spanish, etc.) can be added effortlessly in future releases.

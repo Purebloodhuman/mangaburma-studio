@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 import img2pdf
 
+from core.languages import get_language_spec
 from core.schemas import ExportConfig
 from exporter.common import prepare_encoded_image, sanitize_stem
 
@@ -14,8 +15,9 @@ def export_pdf(
     config: ExportConfig,
     project_name: str,
 ) -> dict[str, Any]:
+    spec = get_language_spec(config.targetLanguage, default="my")
     title = (config.title or project_name or "Manga Chapter").strip()
-    stem = sanitize_stem(config.outputFilename or f"{title}_MM")
+    stem = sanitize_stem(config.outputFilename or f"{title}_{spec.export_suffix}")
     if not stem.lower().endswith(".pdf"):
         stem = f"{stem}.pdf"
     pdf_path = out_dir / stem
@@ -32,7 +34,7 @@ def export_pdf(
         )
         prepared.append(data)
 
-    pdf_bytes = img2pdf.convert(prepared, title=title, producer="MangaBurma Studio")
+    pdf_bytes = img2pdf.convert(prepared, title=title, producer="Mango Studio")
     pdf_path.write_bytes(pdf_bytes)
 
     return {

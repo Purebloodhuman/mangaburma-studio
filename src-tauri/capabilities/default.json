@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop capabilities for MangaBurma Studio",
+  "description": "Default desktop capabilities for Mango Studio",
   "windows": ["main"],
   "permissions": [
     "core:default",

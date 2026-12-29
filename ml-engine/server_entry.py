@@ -21,7 +21,7 @@ def main() -> None:
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
     os.environ.setdefault("PYTHONUTF8", "1")
 
-    parser = argparse.ArgumentParser(description="MangaBurma Studio Local ML Sidecar")
+    parser = argparse.ArgumentParser(description="Mango Studio Local ML Sidecar")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()

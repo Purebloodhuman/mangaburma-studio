@@ -61,7 +61,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="MangaBurma ML & Export Engine", version="0.2.0", lifespan=_lifespan)
+app = FastAPI(title="Mango Studio ML & Export Engine", version="0.3.1", lifespan=_lifespan)
 
 
 @app.middleware("http")

@@ -2,7 +2,8 @@ import { renderPageToBlob } from "@/lib/renderer/pageRenderer";
 import { engineApi } from "@/services/api";
 import type { ExportConfig, ExportFormat, ExportResult, ProjectData } from "@/types";
 
-export const EXPORT_PREFS_KEY = "mangaburma_export_prefs_v1";
+export const EXPORT_PREFS_KEY = "mango_export_prefs_v1";
+const LEGACY_EXPORT_PREFS_KEY = "mangaburma_export_prefs_v1";
 
 export interface SavedExportPrefs {
   format: ExportFormat;
@@ -34,7 +35,11 @@ export const DEFAULT_EXPORT_PREFS: SavedExportPrefs = {
 
 export function loadSavedExportPrefs(): SavedExportPrefs {
   try {
-    const raw = localStorage.getItem(EXPORT_PREFS_KEY);
+    let raw = localStorage.getItem(EXPORT_PREFS_KEY);
+    if (!raw) {
+      raw = localStorage.getItem(LEGACY_EXPORT_PREFS_KEY);
+      if (raw) localStorage.setItem(EXPORT_PREFS_KEY, raw);
+    }
     if (!raw) return DEFAULT_EXPORT_PREFS;
     return { ...DEFAULT_EXPORT_PREFS, ...JSON.parse(raw) };
   } catch {

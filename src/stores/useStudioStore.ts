@@ -40,12 +40,30 @@ import type {
 } from "@/types";
 import { DEFAULT_TEXT_STYLE } from "@/types";
 
-const SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
-const THEME_STORAGE_KEY = "mangaburma_theme_v1";
-const BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.3.0";
+const SETTINGS_STORAGE_KEY = "mango_translator_settings_v1";
+const LEGACY_SETTINGS_STORAGE_KEY = "mangaburma_translator_settings_v1";
+const THEME_STORAGE_KEY = "mango_theme_v1";
+const LEGACY_THEME_STORAGE_KEY = "mangaburma_theme_v1";
+const BATCH_PREFS_KEY = "mango_batch_prefs_v1";
+const LEGACY_BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
+export const APP_VERSION = "0.3.1";
 const GITHUB_LATEST_RELEASE_URL =
-  "https://api.github.com/repos/Purebloodhuman/mangaburma-studio/releases/latest";
+  "https://api.github.com/repos/Purebloodhuman/mango-studio/releases/latest";
+
+function readStorageWithLegacy(key: string, legacyKey: string): string | null {
+  try {
+    const val = localStorage.getItem(key);
+    if (val !== null) return val;
+    const legacy = localStorage.getItem(legacyKey);
+    if (legacy !== null) {
+      localStorage.setItem(key, legacy);
+      return legacy;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 interface SavedBatchPrefs {
   skipFirstPages: number;
@@ -61,7 +79,7 @@ const DEFAULT_BATCH_PREFS: SavedBatchPrefs = {
 
 function loadBatchPrefs(): SavedBatchPrefs {
   try {
-    const raw = localStorage.getItem(BATCH_PREFS_KEY);
+    const raw = readStorageWithLegacy(BATCH_PREFS_KEY, LEGACY_BATCH_PREFS_KEY);
     if (!raw) return DEFAULT_BATCH_PREFS;
     return { ...DEFAULT_BATCH_PREFS, ...JSON.parse(raw) };
   } catch {
@@ -77,7 +95,8 @@ function persistBatchPrefs(prefs: SavedBatchPrefs) {
   }
 }
 
-const LAYOUT_STORAGE_KEY = "mangaburma_layout_v1";
+const LAYOUT_STORAGE_KEY = "mango_layout_v1";
+const LEGACY_LAYOUT_STORAGE_KEY = "mangaburma_layout_v1";
 
 interface SavedLayoutPrefs {
   leftSidebarCollapsed: boolean;
@@ -97,7 +116,7 @@ function clampInspectorWidth(w: number): number {
 
 function loadLayoutPrefs(): SavedLayoutPrefs {
   try {
-    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    const raw = readStorageWithLegacy(LAYOUT_STORAGE_KEY, LEGACY_LAYOUT_STORAGE_KEY);
     if (!raw) return DEFAULT_LAYOUT_PREFS;
     const parsed = JSON.parse(raw) as Partial<SavedLayoutPrefs>;
     return {
@@ -146,7 +165,9 @@ function compareSemver(a: string, b: string): number {
 
 function loadTheme(): "dark" | "light" {
   try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+    return readStorageWithLegacy(THEME_STORAGE_KEY, LEGACY_THEME_STORAGE_KEY) === "light"
+      ? "light"
+      : "dark";
   } catch {
     return "dark";
   }
@@ -218,7 +239,7 @@ const DEFAULT_PREFS: SavedProviderPrefs = {
 
 function loadPrefs(): SavedProviderPrefs {
   try {
-    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    const raw = readStorageWithLegacy(SETTINGS_STORAGE_KEY, LEGACY_SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
     const parsed = JSON.parse(raw);
     return {
@@ -721,7 +742,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           set({
             updateInfo: {
               version: native.version.replace(/^v/i, ""),
-              url: "https://github.com/Purebloodhuman/mangaburma-studio/releases/latest",
+              url: "https://github.com/Purebloodhuman/mango-studio/releases/latest",
               notes: native.body || undefined,
               nativeReady: true,
             },

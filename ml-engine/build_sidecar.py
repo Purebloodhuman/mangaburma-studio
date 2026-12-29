@@ -27,7 +27,7 @@ def main() -> None:
         "--noconfirm",
         "--clean",
         "--name",
-        "mangaburma-engine",
+        "mango-engine",
         "--paths",
         str(ml_dir),
         "--distpath",
@@ -135,7 +135,7 @@ def main() -> None:
     print("[build_sidecar] Running PyInstaller...")
     subprocess.run(cmd, cwd=str(ml_dir), check=True)
 
-    built_dir = dist_dir / "mangaburma-engine"
+    built_dir = dist_dir / "mango-engine"
     if not built_dir.exists():
         raise FileNotFoundError(f"Expected PyInstaller output at {built_dir}")
 

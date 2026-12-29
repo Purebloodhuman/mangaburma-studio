@@ -61,7 +61,7 @@ jobs:
         run: |
           TAG="${{ github.ref_name }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "MangaBurma Studio $TAG" --generate-notes
+            gh release create "$TAG" --draft --title "Mango Studio $TAG" --generate-notes
           fi
 
   release-windows:
@@ -108,11 +108,11 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "dev" }
-          $stage = "portable_stage/MangaBurma-Studio-$tag-windows-x64-portable"
+          $stage = "portable_stage/Mango-Studio-$tag-windows-x64-portable"
           New-Item -ItemType Directory -Force -Path "$stage/resources" | Out-Null
-          Copy-Item "src-tauri/target/release/mangaburma-studio.exe" "$stage/MangaBurma Studio.exe"
+          Copy-Item "src-tauri/target/release/mango-studio.exe" "$stage/Mango Studio.exe"
           Copy-Item -Recurse "src-tauri/resources/ml-engine-bin" "$stage/resources/ml-engine-bin"
-          Compress-Archive -Path "$stage" -DestinationPath "MangaBurma-Studio-$tag-windows-x64-portable.zip" -Force
+          Compress-Archive -Path "$stage" -DestinationPath "Mango-Studio-$tag-windows-x64-portable.zip" -Force
 
       - name: Upload Windows Artifacts (Manual Dispatch)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -121,7 +121,7 @@ jobs:
           name: windows-bundles
           path: |
             src-tauri/target/release/bundle/nsis/*-setup.exe
-            MangaBurma-Studio-*-windows-x64-portable.zip
+            Manga-Studio-*-windows-x64-portable.zip
           if-no-files-found: error
 
       - name: Upload Windows Assets to GitHub Release
@@ -135,7 +135,7 @@ jobs:
           if (-not $exe) { throw "NSIS installer (*-setup.exe) not found in src-tauri/target/release/bundle/nsis" }
           $sig = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe.sig" | Select-Object -First 1
           if (-not $sig) { throw "Updater signature (*-setup.exe.sig) not found in src-tauri/target/release/bundle/nsis" }
-          $zip = Get-Item "MangaBurma-Studio-$tag-windows-x64-portable.zip"
+          $zip = Get-Item "Mango-Studio-$tag-windows-x64-portable.zip"
           gh release upload $tag $exe.FullName $sig.FullName $zip.FullName --clobber
 
   release-macos:
@@ -251,7 +251,7 @@ jobs:
 
           manifest = {
               "version": version,
-              "notes": f"MangaBurma Studio {tag}",
+              "notes": f"Mango Studio {tag}",
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "platforms": platforms,
           }

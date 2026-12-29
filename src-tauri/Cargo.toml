@@ -1,13 +1,13 @@
 [package]
-name = "mangaburma-studio"
-version = "0.3.0"
-description = "English to Burmese Manga Translator Desktop Studio"
-authors = ["MangaBurma Studio"]
+name = "mango-studio"
+version = "0.3.1"
+description = "Multi-Language Both-Way Manga Translator & Typesetting Desktop Studio"
+authors = ["Mango Studio"]
 edition = "2021"
 rust-version = "1.93"
 
 [lib]
-name = "mangaburma_studio_lib"
+name = "mango_studio_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

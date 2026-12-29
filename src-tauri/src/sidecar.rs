@@ -209,8 +209,8 @@ impl SidecarManager {
             c
         };
 
-        cmd.env("MANGABURMA_TOKEN", &token)
-            .env("MANGABURMA_DATA_DIR", data_dir.to_string_lossy().as_ref())
+        cmd.env("MANGO_TOKEN", &token)
+            .env("MANGO_DATA_DIR", data_dir.to_string_lossy().as_ref())
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
             .stdout(Stdio::null())
@@ -495,9 +495,9 @@ fn wait_for_port(state: &Mutex<SidecarState>, port: u16, timeout: Duration) -> b
 
 fn resolve_bundled_sidecar() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
-    let bin_name = "mangaburma-engine.exe";
+    let bin_name = "mango-engine.exe";
     #[cfg(not(target_os = "windows"))]
-    let bin_name = "mangaburma-engine";
+    let bin_name = "mango-engine";
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {

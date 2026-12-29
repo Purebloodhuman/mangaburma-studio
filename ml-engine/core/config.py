@@ -5,7 +5,10 @@ from pathlib import Path
 
 
 def get_data_dir() -> Path:
-    env_dir = os.environ.get("MANGABURMA_DATA_DIR", "").strip()
+    env_dir = (
+        os.environ.get("MANGO_DATA_DIR", "").strip()
+        or os.environ.get("MANGABURMA_DATA_DIR", "").strip()
+    )
     if env_dir:
         path = Path(env_dir)
     else:
@@ -22,4 +25,7 @@ EXPORTS_DIR = DATA_DIR / "exports"
 for _d in (PROJECTS_DIR, MODELS_DIR, EXPORTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-LOCAL_TOKEN = os.environ.get("MANGABURMA_TOKEN", "").strip()
+LOCAL_TOKEN = (
+    os.environ.get("MANGO_TOKEN", "").strip()
+    or os.environ.get("MANGABURMA_TOKEN", "").strip()
+)
