@@ -989,6 +989,7 @@ export const SettingsModal: React.FC = () => {
                       <label className="space-y-1">
                         <span className="studio-muted block">Parallel Workers (Cloud & Local CLIs)</span>
                         <select
+                          aria-label="Parallel workers"
                           value={prefs.parallelPages ?? 1}
                           onChange={(e) =>
                             updatePrefs({ parallelPages: Number(e.target.value) })
@@ -996,8 +997,27 @@ export const SettingsModal: React.FC = () => {
                           className="w-full h-8 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
                         >
                           <option value={1}>1× Sequential (Strict Story Context)</option>
-                          <option value={2}>2× Fast Parallel (Recommended Speedup)</option>
-                          <option value={3}>3× Max Speed (High Quota / Fast PC)</option>
+                          <option value={2}>2× Fast Parallel</option>
+                          <option value={3}>3× Rapid Parallel (Recommended for CLIs)</option>
+                          <option value={4}>4× Turbo (Max Local CLIs / Cloud)</option>
+                          <option value={5}>5× Ultra (Cloud APIs)</option>
+                          <option value={6}>6× Max Speed (Cloud APIs)</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="studio-muted block">CLI Pages per Call (Local CLIs)</span>
+                        <select
+                          aria-label="CLI pages per call"
+                          value={prefs.batchPages ?? 2}
+                          onChange={(e) =>
+                            updatePrefs({ batchPages: Number(e.target.value) })
+                          }
+                          className="w-full h-8 px-2.5 rounded-lg studio-input text-xs cursor-pointer"
+                        >
+                          <option value={1}>1 page / call (Maximum per-page focus)</option>
+                          <option value={2}>2 pages / call (Recommended — smart 26-bubble cap)</option>
+                          <option value={3}>3 pages / call (Fastest on light pages — smart cap)</option>
                         </select>
                       </label>
 

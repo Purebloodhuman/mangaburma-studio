@@ -14,6 +14,7 @@ from pipeline.ocr import clean_ocr_text
 
 LineBox = tuple[int, int, int, int, float, str]
 PAGE_NUMBER_RE = re.compile(r"^\d{1,3}$")
+ZERO_NOISE_RE = re.compile(r"^[0oO\s]+$")
 
 
 def _letterbox(
@@ -79,6 +80,74 @@ def _is_standalone_page_number(
         if near_edge:
             return True
     return False
+
+
+def _is_noise_line(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    conf: float,
+    text: str,
+    source_lang: str = "en",
+) -> bool:
+    """
+    Conservatively filter tiny stray art/bubble-dot OCR false positives on English pages
+    (e.g. '0', 'O', '0 0', ')', '///', 'U', 'S', low-conf '1 -') while keeping short real
+    words, punctuation reactions, emoticons, and ratios ('IT...', 'Eh?', ':(', '!!', '5/5', 'I').
+    """
+    if source_lang != "en":
+        return False
+    s = (text or "").strip()
+    if not s:
+        return False
+    bw, bh = x2 - x1, y2 - y1
+    letters = sum(c.isalpha() for c in s)
+    digits = sum(c.isdigit() for c in s)
+    # 1) Small standalone 0 / O / o / "0 0" (bubble tail dots / katakana circles)
+    if ZERO_NOISE_RE.match(s) and bw < 95 and bh < 95:
+        return True
+    # 2) Pure punctuation with no ! or ? and not a known emoticon / ellipsis
+    if letters == 0 and digits == 0:
+        if any(c in "!?" for c in s):
+            return False
+        if s in (":(", ":)", ":-)", ":-(", "...", ".."):
+            return False
+        return True
+    # 3) Tiny single-letter non-word fragment (e.g. stray 'S', 'U', 'Y')
+    if len(s) == 1 and letters == 1 and bw < 55 and bh < 55 and s.upper() != "I":
+        return True
+    # 4) Small low-confidence digit+punct fragment like '1 -' (keep ratios like '5/5' or 'Lv:1')
+    if (
+        letters == 0
+        and digits > 0
+        and conf < 0.72
+        and bw < 95
+        and bh < 95
+        and "/" not in s
+        and ":" not in s
+        and "%" not in s
+    ):
+        return True
+    return False
+
+
+def _line_bg_polarity(gray: np.ndarray, line: LineBox) -> str:
+    """Return 'dark', 'light', or 'mixed' based on local background around a text line."""
+    h, w = gray.shape[:2]
+    x1, y1, x2, y2 = line[0], line[1], line[2], line[3]
+    px1, py1 = max(0, x1 - 4), max(0, y1 - 4)
+    px2, py2 = min(w, x2 + 4), min(h, y2 + 4)
+    roi = gray[py1:py2, px1:px2]
+    if roi.size == 0:
+        return "mixed"
+    p85 = float(np.percentile(roi, 85))
+    med = float(np.median(roi))
+    if p85 < 140.0 and med < 85.0:
+        return "dark"
+    if p85 > 205.0 and med > 150.0:
+        return "light"
+    return "mixed"
 
 
 def _recover_bubble_interior_text(
@@ -308,6 +377,22 @@ def _has_dark_barrier_between(
             if float(np.max(col_dark_ratio)) > 0.42:
                 return True
 
+    # Curved/slanted dark bubble outline across a narrow horizontal gap on shared vertical band
+    if max(x1a, x1b) > min(x2a, x2b) + 2:
+        gx1 = max(0, min(x2a, x2b))
+        gx2 = min(w, max(x1a, x1b))
+        ov_y1 = max(0, max(y1a, y1b))
+        ov_y2 = min(h, min(y2a, y2b))
+        if ov_y2 - ov_y1 < 8:
+            ov_y1 = max(0, min(y1a, y1b))
+            ov_y2 = min(h, max(y2a, y2b))
+        if gx2 > gx1 + 2 and ov_y2 > ov_y1 + 6:
+            strip = gray[ov_y1:ov_y2, gx1:gx2]
+            if float(np.max(np.mean(strip < 120, axis=0))) > 0.42:
+                return True
+            if (gx2 - gx1) <= 45 and float(np.mean(np.any(strip < 115, axis=1))) >= 0.72:
+                return True
+
     # Vertical gap between two stacked boxes
     if max(y1a, y1b) > min(y2a, y2b) + 4:
         gy1 = max(0, min(y2a, y2b))
@@ -323,6 +408,39 @@ def _has_dark_barrier_between(
             if float(np.max(row_dark_ratio)) > 0.48:
                 return True
 
+    return False
+
+
+def _box_overlaps_any(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    boxes: list[tuple[int, int, int, int]],
+) -> bool:
+    for fx1, fy1, fx2, fy2 in boxes:
+        if x2 > fx1 and x1 < fx2 and y2 > fy1 and y1 < fy2:
+            return True
+    return False
+
+
+def _is_plausible_recovered_strip_text(
+    text: str,
+    conf: float,
+    existing_text: str = "",
+) -> bool:
+    """Validate text read from an interior-recovered top/bottom strip and reject duplicates."""
+    s = (text or "").strip()
+    if not s or conf < 0.72:
+        return False
+    if existing_text:
+        ex_low = existing_text.strip().lower()
+        s_low = s.lower()
+        if ex_low.startswith(s_low) or ex_low.endswith(s_low):
+            return False
+    letters = sum(c.isalpha() for c in s)
+    if letters >= 2 or any(c in "!?" for c in s) or s in ("...", "..", "I", "a", "A"):
+        return True
     return False
 
 
@@ -511,17 +629,36 @@ class ComicTextDetectorONNX(BaseDetector):
                 # Skip tiny standalone page numbers in margins
                 if _is_standalone_page_number(x1, y1, x2, y2, text, orig_w, orig_h):
                     continue
+                if scope != "all_including_sfx" and _is_noise_line(
+                    x1, y1, x2, y2, conf, text, source_lang=source_lang
+                ):
+                    continue
                 line_boxes.append((x1, y1, x2, y2, conf, text))
 
         if not line_boxes:
             return []
 
+        max_w_ratio = 0.72 if scope == "all_including_sfx" else 0.55
+        max_h_ratio = 0.60 if scope == "all_including_sfx" else 0.45
+
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
         raw_groups = _cluster_text_lines(line_boxes, gray, orig_w, orig_h)
-        # Split side-by-side multi-column double speech bubbles along clean vertical whitespace gutters
+        # Split side-by-side multi-column double speech bubbles along clean vertical whitespace gutters,
+        # handle figure-8 bridged double bubbles, and rescue oversize mega-clusters instead of dropping them.
         groups: list[list[LineBox]] = []
         for g in raw_groups:
-            groups.extend(_split_multicolumn_group(g, gray))
+            for sg in _split_multicolumn_group(g, gray):
+                for bg in _split_bridged_double_bubble(
+                    sg, image_bgr, gray, ocr_engine=ocr_engine, source_lang=source_lang
+                ):
+                    if all(_is_vertical_line(it[0], it[1], it[2], it[3]) for it in bg):
+                        groups.append(bg)
+                    else:
+                        groups.extend(
+                            _rescue_oversize_group(
+                                bg, orig_w, orig_h, max_w_ratio=max_w_ratio, max_h_ratio=max_h_ratio
+                            )
+                        )
 
         raw_group_boxes = [
             (
@@ -549,8 +686,6 @@ class ComicTextDetectorONNX(BaseDetector):
                 if bw > orig_w * 0.26 or bh > orig_h * 0.90:
                     continue
             else:
-                max_w_ratio = 0.72 if scope == "all_including_sfx" else 0.55
-                max_h_ratio = 0.60 if scope == "all_including_sfx" else 0.45
                 if bw > orig_w * max_w_ratio or bh > orig_h * max_h_ratio:
                     continue
 
@@ -578,10 +713,24 @@ class ComicTextDetectorONNX(BaseDetector):
             pad_x = max(8, int(bw * (0.12 if is_vert_group else 0.09)))
             pad_y = max(8, int(bh * (0.02 if is_vert_group else 0.10)))
 
+            base_parts: list[str] = []
+            base_text = ""
+            if not is_vert_group:
+                line_bucket = max(14.0, (bh * 0.08))
+                ordered_lines = sorted(
+                    group_lines,
+                    key=lambda it: (round(((it[1] + it[3]) * 0.5) / line_bucket), (it[0] + it[2]) * 0.5),
+                )
+                base_parts = [it[5] for it in ordered_lines if it[5].strip()]
+                base_text = clean_ocr_text(base_parts, source_lang=source_lang)
+
             extra_mask: Optional[np.ndarray] = None
             extra_origin = (x1, y1)
+            extra_top_txt = ""
+            extra_bot_txt = ""
             recovered_new_line = False
             if not is_vert_group:
+                ox1, oy1, ox2, oy2 = x1, y1, x2, y2
                 line_h = float(np.median([max(8, it[3] - it[1]) for it in group_lines]))
                 sibling_boxes = [b for bi, b in enumerate(raw_group_boxes) if bi != g_idx]
                 rx1, ry1, rx2, ry2, rec_mask = _recover_bubble_interior_text(
@@ -594,14 +743,42 @@ class ComicTextDetectorONNX(BaseDetector):
                     forbidden_boxes=sibling_boxes,
                 )
                 if rec_mask is not None:
-                    # Only re-run crop OCR if interior recovery actually expanded outward
-                    # enough to capture a missed word/line (like 'COULD' above the box).
-                    if (
-                        (y1 - ry1) > line_h * 0.45
-                        or (ry2 - y2) > line_h * 0.45
-                        or (x1 - rx1) > line_h * 0.55
-                        or (rx2 - x2) > line_h * 0.55
-                    ):
+                    if ocr_engine is not None and hasattr(ocr_engine, "recognize_line"):
+                        # Fast rec-only OCR (~12ms) strictly on genuinely recovered top/bottom strips
+                        # instead of re-running slow DBNet+CRNN over the whole bubble.
+                        if (oy1 - ry1) > line_h * 0.55 and (oy1 - ry1) <= line_h * 2.2:
+                            strip_mask = rec_mask[: oy1 - ry1, :]
+                            ys_m, xs_m = np.where(strip_mask > 0)
+                            if xs_m.size >= 15 and (int(xs_m.max()) - int(xs_m.min())) >= line_h * 0.5:
+                                sy1 = max(0, ry1 + int(ys_m.min()) - 3)
+                                sy2 = min(orig_h, ry1 + int(ys_m.max()) + 4)
+                                sx1 = max(0, rx1 + int(xs_m.min()) - 4)
+                                sx2 = min(orig_w, rx1 + int(xs_m.max()) + 5)
+                                if not _box_overlaps_any(sx1, sy1, sx2, sy2, sibling_boxes):
+                                    rres = ocr_engine.recognize_line(
+                                        image_bgr[sy1:sy2, sx1:sx2], source_lang=source_lang
+                                    )
+                                    if _is_plausible_recovered_strip_text(
+                                        rres.text, rres.confidence, existing_text=base_text
+                                    ):
+                                        extra_top_txt = rres.text
+                        if (ry2 - oy2) > line_h * 0.55 and (ry2 - oy2) <= line_h * 2.2:
+                            strip_mask = rec_mask[oy2 - ry1 :, :]
+                            ys_m, xs_m = np.where(strip_mask > 0)
+                            if xs_m.size >= 15 and (int(xs_m.max()) - int(xs_m.min())) >= line_h * 0.35:
+                                sy1 = max(0, oy2 + int(ys_m.min()) - 3)
+                                sy2 = min(orig_h, oy2 + int(ys_m.max()) + 4)
+                                sx1 = max(0, rx1 + int(xs_m.min()) - 4)
+                                sx2 = min(orig_w, rx1 + int(xs_m.max()) + 5)
+                                if not _box_overlaps_any(sx1, sy1, sx2, sy2, sibling_boxes):
+                                    rres = ocr_engine.recognize_line(
+                                        image_bgr[sy1:sy2, sx1:sx2], source_lang=source_lang
+                                    )
+                                    if _is_plausible_recovered_strip_text(
+                                        rres.text, rres.confidence, existing_text=base_text
+                                    ):
+                                        extra_bot_txt = rres.text
+                    elif (oy1 - ry1) > line_h * 0.55 or (ry2 - oy2) > line_h * 0.55:
                         recovered_new_line = True
                     extra_origin = (rx1, ry1)
                     extra_mask = rec_mask
@@ -635,26 +812,25 @@ class ComicTextDetectorONNX(BaseDetector):
                         ],
                         extra_mask[:paste_h, :paste_w],
                     )
-            # Join already-recognized full-page OCR lines in reading order so crisp horizontal
-            # bubbles skip a redundant second RapidOCR crop pass (~3x faster on 4K pages!).
+            # Join already-recognized full-page OCR lines (plus any fast rec-only recovered
+            # top/bottom strip) so crisp horizontal bubbles skip slow full-bubble crop OCR.
             grouped_ocr_text = ""
             if not is_vert_group:
-                line_bucket = max(14.0, (bh * 0.08))
-                ordered_lines = sorted(
-                    group_lines,
-                    key=lambda it: (round(((it[1] + it[3]) * 0.5) / line_bucket), (it[0] + it[2]) * 0.5),
+                parts = (
+                    ([extra_top_txt] if extra_top_txt else [])
+                    + base_parts
+                    + ([extra_bot_txt] if extra_bot_txt else [])
                 )
-                grouped_ocr_text = clean_ocr_text(
-                    [it[5] for it in ordered_lines if it[5].strip()],
-                    source_lang=source_lang,
-                )
+                grouped_ocr_text = clean_ocr_text(parts, source_lang=source_lang)
 
             # Re-run high-res crop OCR only when needed: vertical rotated strips, bubbles where
             # interior recovery expanded enough to catch a missed word/line (e.g. 'COULD'),
             # low confidence, or empty text.
+            has_empty_split_line = any(not (it[5] or "").strip() for it in group_lines)
             needs_crop_ocr = (
                 is_vert_group
                 or recovered_new_line
+                or has_empty_split_line
                 or (conf < 0.72)
                 or (not grouped_ocr_text)
             )
@@ -710,18 +886,27 @@ def _cluster_text_lines(
     )
     median_h = float(horiz_heights[len(horiz_heights) // 2]) if horiz_heights else img_h * 0.02
     max_sane_h = max(median_h * 2.2, img_h * 0.045)
+    pols = [_line_bg_polarity(gray, it) for it in lines]
 
     for i in range(n):
         x1a, y1a, x2a, y2a, _, _ = lines[i]
         wa, ha = max(1, x2a - x1a), max(1, y2a - y1a)
+        cya = (y1a + y2a) * 0.5
         vert_a = _is_vertical_line(x1a, y1a, x2a, y2a)
         for j in range(i + 1, n):
             x1b, y1b, x2b, y2b, _, _ = lines[j]
             wb, hb = max(1, x2b - x1b), max(1, y2b - y1b)
+            cyb = (y1b + y2b) * 0.5
             vert_b = _is_vertical_line(x1b, y1b, x2b, y2b)
 
             # Never mix vertical text with horizontal dialogue lines
             if vert_a != vert_b:
+                continue
+
+            # Never merge opposite background polarity (white-on-black banner vs black-on-white bubble)
+            if (pols[i] == "dark" and pols[j] == "light") or (
+                pols[i] == "light" and pols[j] == "dark"
+            ):
                 continue
 
             horiz_gap = max(0, max(x1a, x1b) - min(x2a, x2b))
@@ -743,13 +928,19 @@ def _cluster_text_lines(
                 should_merge = parallel_vertical or same_col_vertical
             else:
                 ref_h = min(max_sane_h, (ha + hb) / 2.0)
+                min_w = min(wa, wb)
+                min_ov = 2.0 if min_w < ref_h * 1.6 else max(6.0, min_w * 0.16)
+                h_ratio = max(ha, hb) / float(min(ha, hb))
                 same_bubble_vertical = (
                     vert_gap <= max(14.0, ref_h * 1.15)
-                    and horiz_overlap > -ref_h * 0.20
+                    and horiz_overlap >= min_ov
                 )
                 same_line_horizontal = (
-                    vert_overlap > ref_h * 0.45
-                    and horiz_gap <= max(12.0, ref_h * 0.55)
+                    h_ratio <= 1.55
+                    and vert_overlap > ref_h * 0.50
+                    and abs(cya - cyb) <= ref_h * 0.35
+                    and horiz_gap <= max(10.0, ref_h * 0.42)
+                    and horiz_overlap <= ref_h * 0.25
                 )
                 should_merge = same_bubble_vertical or same_line_horizontal
 
@@ -882,6 +1073,238 @@ def _split_multicolumn_group(
     return _split_multicolumn_group(left_col, gray, depth + 1) + _split_multicolumn_group(
         right_col, gray, depth + 1
     )
+
+
+def _find_bridge_cut(
+    gray: np.ndarray,
+    line: LineBox,
+    x_hint: float,
+    search_half: float,
+) -> Optional[tuple[int, str, float]]:
+    """Find a dark bubble wall or clean white vertical gap (>=4px) inside `line` near `x_hint`."""
+    x1, y1, x2, y2 = line[0], line[1], line[2], line[3]
+    h, w = gray.shape[:2]
+    sx1 = max(x1 + 14, int(round(x_hint - search_half)))
+    sx2 = min(x2 - 14, int(round(x_hint + search_half)))
+    if sx2 <= sx1 + 4:
+        return None
+    strip = gray[max(0, y1) : min(h, y2), sx1:sx2]
+    if strip.size == 0 or strip.shape[0] < 6:
+        return None
+    full_strip = gray[max(0, y1) : min(h, y2), max(0, x1) : min(w, x2)]
+    bg = float(np.percentile(full_strip, 90))
+    ink = strip < max(120.0, bg - 45.0)
+    col_ink = np.mean(ink, axis=0)
+
+    # 1) Prefer a dark bubble wall cutting top-to-bottom of the line box
+    wall_cols = [
+        sx1 + i
+        for i in range(strip.shape[1])
+        if np.min(strip[:4, i]) < 130 and np.min(strip[-4:, i]) < 130
+    ]
+    if wall_cols:
+        best_w = min(wall_cols, key=lambda c: abs(c - x_hint))
+        return best_w, "wall", 10.0
+
+    # 2) Clean ink-free white gap >= 4px
+    best_run: Optional[tuple[int, str, float, int]] = None
+    cur: Optional[int] = None
+    for i, v in enumerate(col_ink):
+        if v <= 0.03:
+            if cur is None:
+                cur = i
+        else:
+            if cur is not None:
+                run_w = i - cur
+                if run_w >= 4:
+                    mid = sx1 + (cur + i) * 0.5
+                    score = run_w * 2.0 - abs(mid - x_hint) * 0.35
+                    if best_run is None or score > best_run[2]:
+                        best_run = (int(round(mid)), "gap", score, run_w)
+                cur = None
+    if cur is not None:
+        run_w = len(col_ink) - cur
+        if run_w >= 4:
+            mid = sx1 + (cur + len(col_ink)) * 0.5
+            score = run_w * 2.0 - abs(mid - x_hint) * 0.35
+            if best_run is None or score > best_run[2]:
+                best_run = (int(round(mid)), "gap", score, run_w)
+    if best_run is not None:
+        return best_run[0], best_run[1], float(best_run[3])
+    return None
+
+
+def _split_bridged_double_bubble(
+    group_lines: list[LineBox],
+    image_bgr: np.ndarray,
+    gray: np.ndarray,
+    ocr_engine=None,
+    source_lang: str = "en",
+    depth: int = 0,
+) -> list[list[LineBox]]:
+    """
+    Split figure-8 / touching double speech bubbles where RapidOCR merged 1-2 middle
+    rows across both bubbles while >=2 pure left lines and >=2 pure right lines exist
+    on opposite sides of a vertical seam. Re-reads split half-lines via fast rec-only OCR.
+    """
+    if depth >= 3 or len(group_lines) < 5:
+        return [group_lines]
+    if all(_is_vertical_line(it[0], it[1], it[2], it[3]) for it in group_lines):
+        return [group_lines]
+
+    heights = sorted(max(4, it[3] - it[1]) for it in group_lines)
+    ref_h = float(heights[len(heights) // 2])
+    gx1 = min(it[0] for it in group_lines)
+    gx2 = max(it[2] for it in group_lines)
+    if (gx2 - gx1) < ref_h * 5.2:
+        return [group_lines]
+
+    candidates: set[int] = set()
+    for it in group_lines:
+        w = it[2] - it[0]
+        if w < (gx2 - gx1) * 0.72:
+            candidates.add(it[2])
+            candidates.add(it[0])
+
+    tol = max(6.0, ref_h * 0.38)
+    min_bridge_arm = max(24.0, ref_h * 1.15)
+    best: Optional[tuple[float, list[LineBox], list[LineBox], list[tuple[LineBox, int, str, float]]]] = None
+
+    for x_cut in sorted(candidates):
+        if x_cut < gx1 + ref_h * 1.8 or x_cut > gx2 - ref_h * 1.8:
+            continue
+        pure_l: list[LineBox] = []
+        pure_r: list[LineBox] = []
+        bridging: list[LineBox] = []
+        invalid = False
+        for it in group_lines:
+            l_arm = x_cut - it[0]
+            r_arm = it[2] - x_cut
+            if l_arm >= min_bridge_arm and r_arm >= min_bridge_arm:
+                bridging.append(it)
+            elif it[2] <= x_cut + tol:
+                pure_l.append(it)
+            elif it[0] >= x_cut - tol:
+                pure_r.append(it)
+            else:
+                invalid = True
+                break
+        if invalid:
+            continue
+        if len(pure_l) < 2 or len(pure_r) < 2 or not (1 <= len(bridging) <= 2):
+            continue
+        l_med_cx = float(np.median([(it[0] + it[2]) * 0.5 for it in pure_l]))
+        r_med_cx = float(np.median([(it[0] + it[2]) * 0.5 for it in pure_r]))
+        if (r_med_cx - l_med_cx) < ref_h * 2.8:
+            continue
+
+        cuts: list[tuple[LineBox, int, str, float]] = []
+        ok = True
+        total_gap_w = 0.0
+        for b_line in bridging:
+            res = _find_bridge_cut(gray, b_line, x_cut, search_half=max(16.0, ref_h * 0.75))
+            if res is None:
+                ok = False
+                break
+            cx, kind, gw = res
+            cuts.append((b_line, cx, kind, gw))
+            total_gap_w += gw
+        if not ok:
+            continue
+
+        score = min(len(pure_l), len(pure_r)) * 10.0 + total_gap_w * 1.5 - len(bridging) * 3.0
+        if best is None or score > best[0]:
+            best = (score, pure_l, pure_r, cuts)
+
+    if best is None:
+        return [group_lines]
+
+    _, pure_l, pure_r, cuts = best
+    left_group = list(pure_l)
+    right_group = list(pure_r)
+    h, w = image_bgr.shape[:2]
+    can_rec_line = ocr_engine is not None and hasattr(ocr_engine, "recognize_line")
+
+    for b_line, cx, _kind, _gw in cuts:
+        x1, y1, x2, y2, conf, _ = b_line
+        ly1, ly2 = max(0, y1 - 2), min(h, y2 + 2)
+        if cx - x1 >= 14:
+            lx1, lx2 = max(0, x1 - 2), min(w, cx - 1)
+            l_txt = ""
+            l_conf = conf
+            if can_rec_line and lx2 > lx1 + 3 and ly2 > ly1 + 3:
+                l_res = ocr_engine.recognize_line(image_bgr[ly1:ly2, lx1:lx2], source_lang=source_lang)
+                if l_res and l_res.text.strip():
+                    l_txt = l_res.text
+                    l_conf = l_res.confidence
+            left_group.append((x1, y1, cx - 1, y2, l_conf, l_txt))
+        if x2 - cx >= 14:
+            rx1, rx2 = max(0, cx + 1), min(w, x2 + 2)
+            r_txt = ""
+            r_conf = conf
+            if can_rec_line and rx2 > rx1 + 3 and ly2 > ly1 + 3:
+                r_res = ocr_engine.recognize_line(image_bgr[ly1:ly2, rx1:rx2], source_lang=source_lang)
+                if r_res and r_res.text.strip():
+                    r_txt = r_res.text
+                    r_conf = r_res.confidence
+            right_group.append((cx + 1, y1, x2, y2, r_conf, r_txt))
+
+    return _split_bridged_double_bubble(
+        left_group, image_bgr, gray, ocr_engine=ocr_engine, source_lang=source_lang, depth=depth + 1
+    ) + _split_bridged_double_bubble(
+        right_group, image_bgr, gray, ocr_engine=ocr_engine, source_lang=source_lang, depth=depth + 1
+    )
+
+
+def _rescue_oversize_group(
+    group_lines: list[LineBox],
+    orig_w: int,
+    orig_h: int,
+    max_w_ratio: float = 0.55,
+    max_h_ratio: float = 0.45,
+    depth: int = 0,
+) -> list[list[LineBox]]:
+    """
+    Recursively split an oversize horizontal cluster along its widest inter-line gap
+    so adjacent speech bubbles are rescued instead of silently dropped by size guards.
+    """
+    if depth >= 4 or len(group_lines) <= 1:
+        return [group_lines]
+    x1 = min(it[0] for it in group_lines)
+    y1 = min(it[1] for it in group_lines)
+    x2 = max(it[2] for it in group_lines)
+    y2 = max(it[3] for it in group_lines)
+    bw, bh = x2 - x1, y2 - y1
+    if bw <= orig_w * max_w_ratio and bh <= orig_h * max_h_ratio:
+        return [group_lines]
+
+    if bw / max(1.0, orig_w * max_w_ratio) >= bh / max(1.0, orig_h * max_h_ratio):
+        by_x = sorted(group_lines, key=lambda it: (it[0] + it[2]) * 0.5)
+        best_gap, best_idx = -1e9, -1
+        for k in range(1, len(by_x)):
+            gap = min(it[0] for it in by_x[k:]) - max(it[2] for it in by_x[:k])
+            if gap > best_gap:
+                best_gap, best_idx = gap, k
+        if best_idx > 0:
+            return _rescue_oversize_group(
+                by_x[:best_idx], orig_w, orig_h, max_w_ratio, max_h_ratio, depth + 1
+            ) + _rescue_oversize_group(
+                by_x[best_idx:], orig_w, orig_h, max_w_ratio, max_h_ratio, depth + 1
+            )
+    else:
+        by_y = sorted(group_lines, key=lambda it: (it[1] + it[3]) * 0.5)
+        best_gap, best_idx = -1e9, -1
+        for k in range(1, len(by_y)):
+            gap = min(it[1] for it in by_y[k:]) - max(it[3] for it in by_y[:k])
+            if gap > best_gap:
+                best_gap, best_idx = gap, k
+        if best_idx > 0:
+            return _rescue_oversize_group(
+                by_y[:best_idx], orig_w, orig_h, max_w_ratio, max_h_ratio, depth + 1
+            ) + _rescue_oversize_group(
+                by_y[best_idx:], orig_w, orig_h, max_w_ratio, max_h_ratio, depth + 1
+            )
+    return [group_lines]
 
 
 def _paste_mask_into(
@@ -1084,10 +1507,12 @@ def resolve_adjacent_overlaps(
 
             a.mask = _crop_mask_to_box(a.mask, a.box, new_a_box)
             a.box = new_a_box
-            a.needs_crop_ocr = True
+            if not a.ocr_text.strip() or a.confidence < 0.72:
+                a.needs_crop_ocr = True
             b.mask = _crop_mask_to_box(b.mask, b.box, new_b_box)
             b.box = new_b_box
-            b.needs_crop_ocr = True
+            if not b.ocr_text.strip() or b.confidence < 0.72:
+                b.needs_crop_ocr = True
 
     return out
 

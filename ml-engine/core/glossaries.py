@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from core.config import DATA_DIR
+from core.config import DATA_DIR, atomic_replace
 from core.schemas import GlossaryEntry, SeriesGlossary
 
 
@@ -24,30 +25,33 @@ class SeriesGlossaryStore:
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self._path = path or (DATA_DIR / "series_glossaries.json")
+        self._lock = threading.RLock()
 
     def _load_all(self) -> list[SeriesGlossary]:
-        if not self._path.exists():
-            return []
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if not isinstance(raw, list):
+        with self._lock:
+            if not self._path.exists():
                 return []
-            return [SeriesGlossary.model_validate(item) for item in raw]
-        except Exception:
-            return []
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if not isinstance(raw, list):
+                    return []
+                return [SeriesGlossary.model_validate(item) for item in raw]
+            except Exception:
+                return []
 
     def _save_all(self, items: list[SeriesGlossary]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps([it.model_dump() for it in items], ensure_ascii=False, indent=2)
-        fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".json")
-        os.close(fd)
-        try:
-            Path(tmp).write_text(payload, encoding="utf-8")
-            os.replace(tmp, self._path)
-        except Exception:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps([it.model_dump() for it in items], ensure_ascii=False, indent=2)
+            fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".json")
+            os.close(fd)
+            try:
+                Path(tmp).write_text(payload, encoding="utf-8")
+                atomic_replace(tmp, self._path)
+            except Exception:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
 
     def list_series(self) -> list[SeriesGlossary]:
         items = self._load_all()

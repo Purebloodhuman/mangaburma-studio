@@ -16,7 +16,7 @@ from typing import Callable, Iterable, Optional
 import numpy as np
 from PIL import Image, ImageOps
 
-from core.config import PROJECTS_DIR
+from core.config import PROJECTS_DIR, atomic_replace
 from core.languages import LanguageCode, get_language_spec
 from core.schemas import AutoFitMode, PageRecord, ProjectData, ProjectSummary
 
@@ -102,7 +102,7 @@ class ProjectStore:
             os.close(fd)
             try:
                 im.save(tmp, format="WEBP", quality=80, method=3)
-                os.replace(tmp, thumb_path)
+                atomic_replace(tmp, thumb_path)
             except OSError:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
@@ -141,7 +141,7 @@ class ProjectStore:
             os.close(fd)
             try:
                 resized.save(tmp, format="WEBP", quality=85, method=0)
-                os.replace(tmp, preview_path)
+                atomic_replace(tmp, preview_path)
             except OSError:
                 if os.path.exists(tmp):
                     try:
@@ -226,7 +226,7 @@ class ProjectStore:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fp:
                     fp.write(payload)
-                os.replace(tmp_path, target)
+                atomic_replace(tmp_path, target)
             except Exception:
                 if os.path.exists(tmp_path):
                     try:
@@ -245,11 +245,12 @@ class ProjectStore:
             return self.save_project(project)
 
     def load_project(self, project_id: str) -> ProjectData:
-        path = self.project_json_path(project_id)
-        if not path.exists():
-            raise FileNotFoundError(f"Project not found: {project_id}")
-        raw = path.read_text(encoding="utf-8")
-        return ProjectData.model_validate_json(raw)
+        with self.project_lock(project_id):
+            path = self.project_json_path(project_id)
+            if not path.exists():
+                raise FileNotFoundError(f"Project not found: {project_id}")
+            raw = path.read_text(encoding="utf-8")
+            return ProjectData.model_validate_json(raw)
 
     def list_projects(self) -> list[ProjectSummary]:
         summaries: list[ProjectSummary] = []
@@ -269,7 +270,8 @@ class ProjectStore:
                     summaries.append(cached[1])
                     seen_ids.add(child.name)
                     continue
-                data = ProjectData.model_validate_json(pfile.read_text(encoding="utf-8"))
+                with self.project_lock(child.name):
+                    data = ProjectData.model_validate_json(pfile.read_text(encoding="utf-8"))
                 translated = sum(1 for p in data.pages if p.status in ("review", "done"))
                 first = data.pages[0] if data.pages else None
                 summary = ProjectSummary(

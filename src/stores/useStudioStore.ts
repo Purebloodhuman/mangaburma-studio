@@ -46,7 +46,7 @@ const THEME_STORAGE_KEY = "mango_theme_v1";
 const LEGACY_THEME_STORAGE_KEY = "mangaburma_theme_v1";
 const BATCH_PREFS_KEY = "mango_batch_prefs_v1";
 const LEGACY_BATCH_PREFS_KEY = "mangaburma_batch_prefs_v1";
-export const APP_VERSION = "0.3.1";
+export const APP_VERSION = "0.3.2";
 const GITHUB_LATEST_RELEASE_URL =
   "https://api.github.com/repos/Purebloodhuman/mango-studio/releases/latest";
 
@@ -224,7 +224,7 @@ const DEFAULT_PREFS: SavedProviderPrefs = {
   visionFallback: "auto",
   visionProvider: null,
   visionModel: "",
-  batchPages: 1,
+  batchPages: 2,
   parallelPages: 1,
   pageContextMode: "auto",
   forceCpu: false,

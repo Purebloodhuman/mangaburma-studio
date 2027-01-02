@@ -1054,4 +1054,368 @@ def test_multilanguage_prompts_parsers_exports_and_project_defaults(tmp_path: Pa
     assert "<LanguageISO>zh</LanguageISO>" in xml_zh
 
 
+def test_atomic_replace_retries_winerror5_and_concurrent_project_io(tmp_path: Path):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+    from core.config import atomic_replace
+
+    src = tmp_path / "src.tmp"
+    dst = tmp_path / "dst.json"
+    src.write_text('{"ok": true}', encoding="utf-8")
+    dst.write_text('{"ok": false}', encoding="utf-8")
+
+    real_replace = os.replace
+    attempts = {"n": 0}
+
+    def flaky_replace(a, b):
+        attempts["n"] += 1
+        if attempts["n"] <= 3:
+            raise PermissionError(5, "Access is denied")
+        return real_replace(a, b)
+
+    with patch("core.config.os.replace", side_effect=flaky_replace):
+        atomic_replace(src, dst, attempts=6, base_delay=0.001)
+
+    assert attempts["n"] == 4
+    assert dst.read_text(encoding="utf-8") == '{"ok": true}'
+
+    # Concurrent read/write stress test on ProjectStore
+    store = ProjectStore(tmp_path / "projects_concurrent")
+    proj = store.create_project("Concurrent Chapter")
+
+    def worker(idx: int) -> None:
+        if idx % 2 == 0:
+            p = store.load_project(proj.id)
+            p.name = f"Concurrent Chapter {idx}"
+            store.save_project(p)
+        else:
+            loaded = store.load_project(proj.id)
+            assert loaded.id == proj.id
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(worker, range(40)))
+
+    final = store.load_project(proj.id)
+    assert final.id == proj.id
+
+
+def test_detector_polarity_bridged_split_oversize_rescue_and_noise_filter():
+    from pipeline.detector import (
+        _cluster_text_lines,
+        _is_noise_line,
+        _rescue_oversize_group,
+        _split_bridged_double_bubble,
+    )
+
+    # 1. Conservative noise filter drops stray symbols/dots while keeping real short words & reactions
+    noisy = [
+        (10, 10, 35, 35, 0.99, "0"),
+        (10, 10, 65, 45, 0.80, "0 0"),
+        (10, 10, 35, 35, 0.90, "O"),
+        (10, 10, 35, 35, 0.65, ")"),
+        (10, 10, 35, 35, 0.65, "("),
+        (10, 10, 45, 25, 0.70, "///"),
+        (10, 10, 35, 35, 0.92, "U"),
+        (10, 10, 35, 35, 0.56, "S"),
+        (10, 10, 55, 40, 0.63, "1 -"),
+    ]
+    for x1, y1, x2, y2, conf, txt in noisy:
+        assert _is_noise_line(x1, y1, x2, y2, conf, txt, "en") is True, f"Expected noise: {txt!r}"
+
+    kept = [
+        (10, 10, 75, 45, 0.95, "IT..."),
+        (10, 10, 60, 45, 0.99, "No"),
+        (10, 10, 75, 45, 0.99, "Yes"),
+        (10, 10, 70, 45, 0.98, "Eh?"),
+        (10, 10, 80, 45, 0.99, "Huh"),
+        (10, 10, 75, 45, 0.83, "So."),
+        (10, 10, 60, 45, 0.99, "Oh"),
+        (10, 10, 85, 45, 0.99, "Ah!!"),
+        (10, 10, 45, 45, 0.95, ":("),
+        (10, 10, 55, 45, 0.80, "!!"),
+        (10, 10, 55, 35, 0.99, "5/5"),
+        (10, 10, 30, 40, 0.95, "I"),
+    ]
+    for x1, y1, x2, y2, conf, txt in kept:
+        assert _is_noise_line(x1, y1, x2, y2, conf, txt, "en") is False, f"Expected keep: {txt!r}"
+
+    # 2. Polarity separation: white-on-black banner must NOT merge with adjacent black-on-white bubble
+    pol_img = np.full((400, 700, 3), 255, dtype=np.uint8)
+    cv2.rectangle(pol_img, (280, 120), (620, 220), (15, 15, 15), -1)
+    cv2.putText(pol_img, "BANNER", (320, 185), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (245, 245, 245), 3, cv2.LINE_AA)
+    cv2.putText(pol_img, "hello", (150, 185), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (15, 15, 15), 2, cv2.LINE_AA)
+    pol_gray = cv2.cvtColor(pol_img, cv2.COLOR_BGR2GRAY)
+    pol_lines = [
+        (140, 150, 275, 195, 0.99, "hello"),
+        (295, 140, 600, 200, 0.99, "BANNER"),
+    ]
+    pol_groups = _cluster_text_lines(pol_lines, pol_gray, 700, 400)
+    assert len(pol_groups) == 2
+
+    # 3. Bridged figure-8 double bubble splitter
+    fig8_clean = np.full((400, 640, 3), 255, dtype=np.uint8)
+    cv2.putText(fig8_clean, "NO WAY I", (310, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(fig8_clean, "DIDNT EXPECT", (305, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(fig8_clean, "OUT OF THE", (60, 186), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(fig8_clean, "YOU TO CHOOSE", (305, 186), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(fig8_clean, "DOZENS WHO", (60, 224), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    cv2.putText(fig8_clean, "REINCARNATED", (55, 262), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (15, 15, 15), 2, cv2.LINE_AA)
+    fig8_gray = cv2.cvtColor(fig8_clean, cv2.COLOR_BGR2GRAY)
+    bridged_lines = [
+        (308, 86, 440, 116, 0.99, "NO WAY I"),
+        (303, 124, 490, 154, 0.99, "DIDNT EXPECT"),
+        (58, 162, 505, 192, 0.98, "OUT OF THE YOU TO CHOOSE"),
+        (58, 200, 235, 230, 0.99, "DOZENS WHO"),
+        (53, 238, 255, 268, 0.99, "REINCARNATED"),
+    ]
+    ocr = RapidOCREngine()
+    split_fig8 = _split_bridged_double_bubble(bridged_lines, fig8_clean, fig8_gray, ocr_engine=ocr, source_lang="en")
+    assert len(split_fig8) == 2
+    assert sorted(len(g) for g in split_fig8) == [3, 3]
+
+    # Single-column normal bubble must NOT be split
+    single_col = [
+        (80, 100, 260, 130, 0.99, "HELLO THERE"),
+        (85, 140, 255, 170, 0.99, "MY FRIEND"),
+        (75, 180, 265, 210, 0.99, "HOW ARE YOU"),
+        (90, 220, 250, 250, 0.99, "DOING TODAY"),
+        (110, 260, 230, 290, 0.99, "MY PAL"),
+    ]
+    assert len(_split_bridged_double_bubble(single_col, fig8_clean, fig8_gray, ocr_engine=ocr, source_lang="en")) == 1
+
+    # 4. Oversize cluster rescue splits wide mega-clusters instead of dropping them
+    wide_group = [
+        (100, 1400, 300, 1440, 0.99, "I need to claim"),
+        (100, 1450, 300, 1490, 0.99, "the skills"),
+        (430, 1480, 780, 1540, 0.99, "Reincarnator Benefits"),
+        (860, 1440, 1000, 1490, 0.99, "I'm going"),
+        (860, 1500, 1000, 1550, 0.99, "to die"),
+    ]
+    rescued = _rescue_oversize_group(wide_group, orig_w=1284, orig_h=1826, max_w_ratio=0.55, max_h_ratio=0.45)
+    assert len(rescued) == 2
+    assert sum(len(rg) for rg in rescued) == len(wide_group)
+    for rg in rescued:
+        bw = max(it[2] for it in rg) - min(it[0] for it in rg)
+        assert bw <= 1284 * 0.55
+
+    # 5. Fast rec-only single-line OCR reads a crisp cropped line accurately
+    line_crop = np.full((60, 280, 3), 255, dtype=np.uint8)
+    cv2.putText(line_crop, "OUT OF THE", (18, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (15, 15, 15), 2, cv2.LINE_AA)
+    rec_res = ocr.recognize_line(line_crop, source_lang="en")
+    assert "OUT OF THE" in rec_res.text.upper()
+    assert rec_res.confidence > 0.7
+
+
+def test_resolve_adjacent_overlaps_preserves_crisp_ocr_and_strip_filter():
+    from pipeline.detector import _is_plausible_recovered_strip_text
+
+    # 1. Trimming slightly overlapping high-confidence boxes preserves needs_crop_ocr=False
+    r1 = DetectedRegion(
+        box=BoundingBox(x=100, y=100, w=120, h=80),
+        mask=np.full((80, 120), 255, dtype=np.uint8),
+        confidence=0.99,
+        region_type="bubble",
+        ocr_text="Hello",
+        needs_crop_ocr=False,
+    )
+    r2 = DetectedRegion(
+        box=BoundingBox(x=205, y=105, w=120, h=80),
+        mask=np.full((80, 120), 255, dtype=np.uint8),
+        confidence=0.98,
+        region_type="bubble",
+        ocr_text="World",
+        needs_crop_ocr=False,
+    )
+    trimmed = resolve_adjacent_overlaps([r1, r2], 800, 1100)
+    assert len(trimmed) == 2
+    assert trimmed[0].needs_crop_ocr is False
+    assert trimmed[1].needs_crop_ocr is False
+
+    # Empty text or low confidence still triggers crop OCR after overlap trim
+    r_empty = DetectedRegion(
+        box=BoundingBox(x=100, y=300, w=120, h=80),
+        mask=np.full((80, 120), 255, dtype=np.uint8),
+        confidence=0.99,
+        region_type="bubble",
+        ocr_text="",
+        needs_crop_ocr=False,
+    )
+    r_low = DetectedRegion(
+        box=BoundingBox(x=205, y=305, w=120, h=80),
+        mask=np.full((80, 120), 255, dtype=np.uint8),
+        confidence=0.60,
+        region_type="bubble",
+        ocr_text="maybe",
+        needs_crop_ocr=False,
+    )
+    trimmed_low = resolve_adjacent_overlaps([r_empty, r_low], 800, 1100)
+    assert trimmed_low[0].needs_crop_ocr is True
+    assert trimmed_low[1].needs_crop_ocr is True
+
+    # 2. Recovered strip plausibility filter and duplicate prefix/suffix guard
+    assert _is_plausible_recovered_strip_text("My", 0.99, "immediate goals are these.") is True
+    assert _is_plausible_recovered_strip_text("COULD", 0.95, "THAT BE HIM?") is True
+    assert _is_plausible_recovered_strip_text("!!", 0.85, "WAIT") is True
+    assert _is_plausible_recovered_strip_text("I", 0.90, "think so") is True
+
+    assert _is_plausible_recovered_strip_text("My", 0.50, "immediate goals") is False
+    assert _is_plausible_recovered_strip_text("U", 0.95, "something") is False
+    assert _is_plausible_recovered_strip_text("That's", 0.90, "That's why I'll give you...") is False
+    assert _is_plausible_recovered_strip_text("again.", 0.90, "never make that mistake again.") is False
+
+
+@pytest.mark.asyncio
+async def test_speed_optimizations_smart_auto_bubble_cap_rolling_pool_and_rotated_early_exit(
+    tmp_path: Path, monkeypatch
+):
+    import asyncio
+    import time
+    from unittest.mock import patch
+    from core import projects as projects_mod
+    from core.interfaces import OCRResult, TranslatedItem
+    from core.schemas import TextRegion, TranslateJobRequest, TranslatorConfig
+    from pipeline import orchestrator as orch_mod
+
+    # 1. Smart "auto" page-image attachment skips clean high-conf floating/bubble regions
+    clean_regs = [
+        TextRegion(
+            id="r1",
+            order=1,
+            box=BoundingBox(x=0, y=0, w=100, h=60),
+            englishText="Hello there",
+            ocrConfidence=0.95,
+            regionType="floating",
+        ),
+        TextRegion(
+            id="r2",
+            order=2,
+            box=BoundingBox(x=0, y=80, w=100, h=60),
+            englishText="Alright",
+            ocrConfidence=0.98,
+            regionType="bubble",
+        ),
+    ]
+    assert orch_mod.PipelineOrchestrator._should_attach_page_image(clean_regs, "auto", "en") is False
+    assert orch_mod.PipelineOrchestrator._should_attach_page_image(clean_regs, "always", "en") is True
+    assert orch_mod.PipelineOrchestrator._should_attach_page_image(clean_regs, "auto", "my") is True
+    low_conf_regs = [
+        clean_regs[0].model_copy(update={"ocrConfidence": 0.80}),
+    ]
+    assert orch_mod.PipelineOrchestrator._should_attach_page_image(low_conf_regs, "auto", "en") is True
+    empty_regs = [clean_regs[0].model_copy(update={"englishText": ""})]
+    assert orch_mod.PipelineOrchestrator._should_attach_page_image(empty_regs, "auto", "en") is True
+    flag_regs = [clean_regs[0].model_copy(update={"needsVisionFallback": True})]
+    assert orch_mod.PipelineOrchestrator._should_attach_page_image(flag_regs, "auto", "en") is True
+
+    # 2. Bubble-capped CLI batching packs light clean pages, splits dense or image-rescue pages
+    def _make_page(pid: str, n: int, conf: float = 0.99) -> PageRecord:
+        return PageRecord(
+            id=pid,
+            index=0,
+            filename=f"{pid}.png",
+            width=800,
+            height=1100,
+            originalFile=f"originals/{pid}.png",
+            cleanedFile=f"cleaned/{pid}.png",
+            regions=[
+                TextRegion(
+                    id=f"{pid}_r{i}",
+                    order=i + 1,
+                    box=BoundingBox(x=10, y=10, w=80, h=40),
+                    englishText="Sample text",
+                    ocrConfidence=conf,
+                )
+                for i in range(n)
+            ],
+        )
+
+    p10 = _make_page("p10", 10)
+    p12 = _make_page("p12", 12)
+    p19 = _make_page("p19", 19)
+    p18 = _make_page("p18", 18)
+    p_low = _make_page("plow", 4, conf=0.70)
+
+    assert orch_mod.can_append_to_cli_batch([p10], p12, 2, "auto", "en") is True
+    assert orch_mod.can_append_to_cli_batch([p19], p18, 2, "auto", "en") is False
+    assert orch_mod.can_append_to_cli_batch([p10], p_low, 2, "auto", "en") is False
+    assert orch_mod.can_append_to_cli_batch([p_low], p10, 2, "auto", "en") is False
+
+    # 3. Rolling Semaphore pool starts Page 3 BEFORE slow Page 1 finishes (no fixed wave barrier!)
+    temp_store = ProjectStore(tmp_path / "projects_rolling")
+    monkeypatch.setattr(projects_mod, "project_store", temp_store)
+    monkeypatch.setattr(orch_mod, "project_store", temp_store)
+
+    img = np.full((200, 200, 3), 255, dtype=np.uint8)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    proj = temp_store.create_project("Rolling Pool Test")
+    proj = temp_store.add_image_bytes(
+        proj.id,
+        [(f"0{i}.png", buf.tobytes()) for i in range(1, 5)],
+    )
+    for i, pg in enumerate(proj.pages, start=1):
+        pg.cleanedFile = pg.originalFile
+        pg.regions = [
+            TextRegion(
+                id=f"{pg.id}_r1",
+                order=1,
+                box=BoundingBox(x=10, y=10, w=80, h=40),
+                englishText=f"LINE {i}",
+                ocrConfidence=0.99,
+            )
+        ]
+    temp_store.save_project(proj)
+
+    events_ts: dict[str, float] = {}
+
+    class StaggeredTranslator:
+        async def translate_batch(self, items, **kwargs):
+            label = items[0].english
+            events_ts[f"start_{label}"] = time.perf_counter()
+            delay = 0.22 if label == "LINE 1" else 0.03
+            await asyncio.sleep(delay)
+            events_ts[f"end_{label}"] = time.perf_counter()
+            return [TranslatedItem(id=it.id, burmese=f"မြန်မာ {it.english}") for it in items], ""
+
+    monkeypatch.setattr(orch_mod, "get_translator", lambda _p: StaggeredTranslator())
+    orch = orch_mod.PipelineOrchestrator()
+    req = TranslateJobRequest(
+        pageIds=[p.id for p in proj.pages],
+        translator=TranslatorConfig(
+            provider="gemini",
+            parallelPages=2,
+            pageContextMode="auto",
+            requestDelaySec=0,
+        ),
+        skipVision=True,
+    )
+    job = orch.start_job(proj.id, req)
+    await orch._tasks[job.id]
+
+    assert job.status == "done"
+    assert events_ts["start_LINE 3"] < events_ts["end_LINE 1"], (
+        "Rolling pool should start Page 3 as soon as Page 2 finishes without waiting for slow Page 1"
+    )
+    saved = temp_store.load_project(proj.id)
+    assert all(p.status == "review" for p in saved.pages)
+
+    # 4. RapidOCREngine.recognize_rotated early-exits after 1 call when first orientation is crisp
+    ocr = RapidOCREngine()
+    strip = np.full((180, 40, 3), 255, dtype=np.uint8)
+    with patch.object(ocr, "recognize", return_value=OCRResult(text="HELLO FRIEND", confidence=0.95)) as m_rec:
+        res, rot = ocr.recognize_rotated(strip, source_lang="en")
+        assert rot == 90.0
+        assert res.text == "HELLO FRIEND"
+        assert m_rec.call_count == 1
+
+    with patch.object(ocr, "recognize", return_value=OCRResult(text="", confidence=0.40)) as m_rec2:
+        ocr.recognize_rotated(strip, source_lang="en")
+        assert m_rec2.call_count == 2
+
+
+
+
+
+
 

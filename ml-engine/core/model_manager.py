@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 import httpx
 
-from core.config import MODELS_DIR
+from core.config import MODELS_DIR, atomic_replace
 
 
 @dataclass
@@ -202,7 +202,7 @@ class ModelManager:
             if spec.sha256 and digest.lower() != spec.sha256.lower():
                 raise ValueError(f"Checksum mismatch for {spec.filename}: got {digest}")
 
-            os.replace(part, target)
+            atomic_replace(part, target)
             state.progress = 1.0
             state.status = "done"
         except asyncio.CancelledError:

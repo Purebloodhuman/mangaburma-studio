@@ -15,6 +15,7 @@ from typing import Any, AsyncGenerator, Optional
 import cv2
 import numpy as np
 
+from core.config import atomic_replace
 from core.glossaries import glossary_store, merge_glossaries
 from core.interfaces import OCRResult, TranslationItem
 from core.projects import project_store
@@ -40,6 +41,48 @@ from pipeline.inpainter import (
     restore_region_from_original,
 )
 from pipeline.ocr import RapidOCREngine
+
+
+MAX_CLI_BATCH_BUBBLES = 26
+
+
+def can_append_to_cli_batch(
+    current_pages: list[PageRecord],
+    next_page: PageRecord,
+    max_pages: int,
+    page_context_mode: str,
+    source_lang: str,
+    max_bubbles: int = MAX_CLI_BATCH_BUBBLES,
+) -> bool:
+    """
+    Decide whether `next_page` can safely share a multi-page CLI translation call
+    with `current_pages` without exceeding the bubble cap or mixing image-inspection pages.
+    """
+    if len(current_pages) >= max_pages:
+        return False
+    if not current_pages:
+        return True
+
+    def _bubble_count(pg: PageRecord) -> int:
+        if source_lang == "my":
+            return sum(1 for r in pg.regions if not r.deleted)
+        return sum(1 for r in pg.regions if not r.deleted and r.englishText.strip())
+
+    cur_bubbles = sum(_bubble_count(p) for p in current_pages)
+    next_bubbles = _bubble_count(next_page)
+    if cur_bubbles + next_bubbles > max_bubbles:
+        return False
+
+    cur_needs_img = any(
+        PipelineOrchestrator._should_attach_page_image(p.regions, page_context_mode, source_lang)
+        for p in current_pages
+    )
+    next_needs_img = PipelineOrchestrator._should_attach_page_image(
+        next_page.regions, page_context_mode, source_lang
+    )
+    if cur_needs_img or next_needs_img:
+        return False
+    return True
 
 
 def expand_box_to_bubble_interior(
@@ -201,7 +244,7 @@ def _write_png_atomic(path: Path, data: np.ndarray | bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(raw)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except Exception:
         if os.path.exists(tmp):
             try:
@@ -728,8 +771,8 @@ class PipelineOrchestrator:
           - 'off':    never attach (fastest text-only mode)
           - 'always': always attach 768px numbered page image
           - 'auto':   always attach for Burmese source (vision-primary OCR), or when
-                      any bubble has lower OCR confidence (<0.90), vision fallback flag,
-                      non-bubble type, or very short ambiguous text
+                      any bubble has vision fallback flag, low OCR confidence (<0.85),
+                      empty text, or very short ambiguous text (<=2 chars & conf <0.95)
         """
         if mode == "off":
             return False
@@ -740,11 +783,12 @@ class PipelineOrchestrator:
         for r in regions:
             if r.deleted:
                 continue
+            txt = (r.englishText or "").strip()
             if (
                 r.needsVisionFallback
-                or r.ocrConfidence < 0.90
-                or r.regionType != "bubble"
-                or len((r.englishText or "").strip()) <= 3
+                or r.ocrConfidence < 0.85
+                or not txt
+                or (len(txt) <= 2 and r.ocrConfidence < 0.95)
             ):
                 return True
         return False
@@ -882,104 +926,563 @@ class PipelineOrchestrator:
             translator = get_translator(req.translator.provider)
             is_cli = req.translator.provider.startswith("cli_")
             cli_unit = max(1, min(3, req.translator.batchPages)) if is_cli else 1
+            max_workers = 4 if is_cli else 6
             parallel_workers = (
-                max(1, min(3, req.translator.parallelPages))
+                max(1, min(max_workers, req.translator.parallelPages))
                 if req.translator.requestDelaySec <= 0
                 else 1
             )
-            use_parallel_wave = parallel_workers > 1
-            batch_size = cli_unit * parallel_workers if use_parallel_wave else cli_unit
+            use_rolling_pool = parallel_workers > 1 and total > 1
+            batch_size = cli_unit
             rolling_history: list[str] = []
             completed = 0
             failed_pages = 0
 
-            # Pipeline prefetch: while the current chunk waits on the LLM API over the network,
-            # pre-run local vision + cleaning for the next chunk on a single background worker thread!
-            prefetch_task: Optional[
-                asyncio.Task[
-                    tuple[dict[str, tuple[str, list[TextRegion]]], dict[str, Exception]]
+            async def _translate_page_group(
+                group_pages: list[PageRecord],
+                eff_glossary: list[GlossaryEntry],
+                eff_config: TranslatorConfig,
+            ) -> tuple[list[PageRecord], Optional[str], Optional[Exception]]:
+                g_pairs = [
+                    (pg, reg)
+                    for pg in group_pages
+                    for reg in pg.regions
+                    if not reg.deleted and (reg.englishText.strip() or project.sourceLanguage == "my")
                 ]
-            ] = None
-            prefetch_start: int = -1
-
-            async def _prefetch_chunk(
-                pages_to_prep: list[PageRecord],
-            ) -> tuple[dict[str, tuple[str, list[TextRegion]]], dict[str, Exception]]:
-                results: dict[str, tuple[str, list[TextRegion]]] = {}
-                errors: dict[str, Exception] = {}
-                for np_page in pages_to_prep:
-                    if job.cancel_event.is_set():
-                        raise asyncio.CancelledError()
-                    needs_v = (not req.skipVision) and (
-                        (not req.retranslateOnly) or (not np_page.cleanedFile) or (not np_page.regions)
+                if not g_pairs:
+                    return group_pages, None, None
+                try:
+                    g_items = [
+                        TranslationItem(
+                            id=r.id,
+                            english=(
+                                r.englishText.strip()
+                                or "[Read text directly from numbered box in page image]"
+                            ),
+                            region_type=r.regionType,
+                        )
+                        for _, r in g_pairs
+                    ]
+                    rolling_snapshot = "\n".join(rolling_history[-5:])
+                    g_context = self._build_chapter_context(
+                        project, group_pages[0], rolling_summary=rolling_snapshot
                     )
-                    if not needs_v:
-                        continue
-                    try:
-                        cleaned_rel, regs = await asyncio.to_thread(
-                            self._run_vision_for_page,
-                            project.id,
-                            np_page.id,
-                            np_page.filename,
-                            np_page.originalFile,
-                            project.readingDirection,
-                            copy.deepcopy(project.defaultStyle),
-                            job,
-                            req.translator.detectionScope,
-                            False,
-                            project.sourceLanguage,
+                    g_kwargs: dict[str, Any] = {
+                        "items": g_items,
+                        "config": eff_config,
+                        "tone": project.tone,
+                        "glossary": eff_glossary,
+                        "context_summary": g_context,
+                        "cancel_event": job.cancel_event,
+                    }
+                    if not is_cli:
+                        g_kwargs["on_retry"] = (
+                            lambda msg, pid=group_pages[0].id: job.emit(
+                                {
+                                    "type": "stage",
+                                    "pageId": pid,
+                                    "stage": "retry",
+                                    "message": msg,
+                                }
+                            )
                         )
-                        results[np_page.id] = (cleaned_rel, regs)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as pf_exc:
-                        # Isolate single-page vision error so remaining pages in the chunk still succeed
-                        errors[np_page.id] = pf_exc
-                return results, errors
+                        g_regs_only = [r for _, r in g_pairs]
+                        if (
+                            len(group_pages) == 1
+                            and req.translator.provider
+                            in ("gemini", "openai", "claude", "openrouter")
+                            and self._should_attach_page_image(
+                                g_regs_only,
+                                eff_config.pageContextMode,
+                                project.sourceLanguage,
+                            )
+                        ):
+                            p_jpg = await asyncio.to_thread(
+                                self._build_page_context_jpeg,
+                                project.id,
+                                group_pages[0],
+                                g_regs_only,
+                            )
+                            if p_jpg:
+                                g_kwargs["page_image_jpeg"] = p_jpg
+                    elif req.translator.provider == "cli_agy":
+                        staged_images: list[tuple[str, bytes]] = []
+                        offset = 1
+                        for p_idx, c_page in enumerate(group_pages, start=1):
+                            c_regs = [reg for pg, reg in g_pairs if pg.id == c_page.id]
+                            if not c_regs:
+                                continue
+                            if self._should_attach_page_image(
+                                c_regs,
+                                eff_config.pageContextMode,
+                                project.sourceLanguage,
+                            ):
+                                p_jpg = await asyncio.to_thread(
+                                    self._build_page_context_jpeg,
+                                    project.id,
+                                    c_page,
+                                    c_regs,
+                                    offset,
+                                )
+                                if p_jpg:
+                                    staged_images.append((f"page_{p_idx}.jpg", p_jpg))
+                            offset += len(c_regs)
+                        if staged_images:
+                            g_kwargs["page_images"] = staged_images
 
-            # Process in groups of `batch_size` (1 for Cloud APIs, 1-3 for local CLIs)
-            try:
-                for start in range(0, total, batch_size):
-                    if job.cancel_event.is_set():
-                        raise asyncio.CancelledError()
+                    tr_list, summary_out = await translator.translate_batch(**g_kwargs)
+                    by_id_p = {t.id: t.burmese for t in tr_list}
+                    for _, r in g_pairs:
+                        if r.id in by_id_p and by_id_p[r.id]:
+                            r.burmeseText = by_id_p[r.id]
+                    return group_pages, summary_out, None
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return group_pages, None, exc
 
-                    # Optional RPM pacing delay between pages (useful for Gemini Free Tier)
-                    if start > 0 and req.translator.requestDelaySec > 0:
-                        job.emit(
-                            {
-                                "type": "stage",
-                                "pageId": target_pages[start].id,
-                                "stage": "pace",
-                                "message": f"Pacing API requests ({req.translator.requestDelaySec:.1f}s cooldown)...",
-                            }
-                        )
-                        await sleep_cancellable(req.translator.requestDelaySec, job.cancel_event)
+            if use_rolling_pool:
+                # Rolling producer-consumer pool: starts the next page/batch the instant ANY worker
+                # finishes (no idle straggler wave barrier!) while vision stays queued ahead of LLMs.
+                eff_glossary, eff_config = self._resolve_glossary_and_config(project, req.translator)
+                vision_queue: asyncio.Queue[Optional[PageRecord]] = asyncio.Queue(
+                    maxsize=max(4, parallel_workers * 2)
+                )
+                sem = asyncio.Semaphore(parallel_workers)
+                worker_tasks: list[asyncio.Task[None]] = []
 
-                    chunk_pages = target_pages[start : start + batch_size]
-
+                async def _vision_producer() -> None:
+                    nonlocal completed, failed_pages
                     try:
-                        # Consume prefetched vision results if this chunk was pre-computed in background
-                        prefetched_map: dict[str, tuple[str, list[TextRegion]]] = {}
-                        prefetched_errors: dict[str, Exception] = {}
-                        if prefetch_task is not None and prefetch_start == start:
-                            active_prefetch = prefetch_task
-                            prefetch_task = None
-                            prefetch_start = -1
-                            prefetched_map, prefetched_errors = await active_prefetch
-
-                        # 1. Run local ONNX Vision + OCR + Cleaning for any page not yet prefetched
-                        ready_pages: list[PageRecord] = []
-                        for page in chunk_pages:
+                        for p_idx, page in enumerate(target_pages):
                             if job.cancel_event.is_set():
                                 raise asyncio.CancelledError()
                             page.status = "processing"
                             page.error = None
                             self._save_page_update(project.id, page)
 
-                            if page.id in prefetched_errors:
-                                v_exc = prefetched_errors[page.id]
+                            should_run_vision = (not req.skipVision) and (
+                                (not req.retranslateOnly)
+                                or (not page.cleanedFile)
+                                or (not page.regions)
+                            )
+                            if should_run_vision:
+                                try:
+                                    cleaned_rel, regs = await asyncio.to_thread(
+                                        self._run_vision_for_page,
+                                        project.id,
+                                        page.id,
+                                        page.filename,
+                                        page.originalFile,
+                                        project.readingDirection,
+                                        copy.deepcopy(project.defaultStyle),
+                                        job,
+                                        req.translator.detectionScope,
+                                        p_idx == 0,
+                                        project.sourceLanguage,
+                                    )
+                                    page.cleanedFile = cleaned_rel
+                                    page.regions = regs
+                                    self._save_page_update(project.id, page)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as v_exc:
+                                    page.status = "error"
+                                    page.error = str(v_exc)
+                                    failed_pages += 1
+                                    completed += 1
+                                    self._save_page_update(project.id, page)
+                                    job.emit(
+                                        {
+                                            "type": "page_error",
+                                            "pageId": page.id,
+                                            "filename": page.filename,
+                                            "completed": completed,
+                                            "total": total,
+                                            "message": f"{page.filename} failed: {v_exc}",
+                                        }
+                                    )
+                                    continue
+
+                            for reg in page.regions:
+                                if job.cancel_event.is_set():
+                                    raise asyncio.CancelledError()
+                                if reg.deleted:
+                                    continue
+                                await self._maybe_vision_fallback(project, page, reg, req.translator)
+
+                            await vision_queue.put(page)
+                    finally:
+                        await vision_queue.put(None)
+
+                async def _run_worker(group_pages: list[PageRecord]) -> None:
+                    nonlocal completed, failed_pages, rolling_history
+                    try:
+                        page_names = ", ".join(p.filename for p in group_pages)
+                        job.emit(
+                            {
+                                "type": "stage",
+                                "pageId": group_pages[0].id,
+                                "stage": "translate",
+                                "message": f"Translating {page_names} ({parallel_workers}× rolling) via {req.translator.provider}...",
+                            }
+                        )
+                        g_pages, summary_out, err = await _translate_page_group(
+                            group_pages, eff_glossary, eff_config
+                        )
+                        if err is not None:
+                            for c_page in g_pages:
+                                c_page.status = "error"
+                                c_page.error = str(err)
+                                failed_pages += 1
+                                completed += 1
+                                self._save_page_update(project.id, c_page)
+                                job.emit(
+                                    {
+                                        "type": "page_error",
+                                        "pageId": c_page.id,
+                                        "filename": c_page.filename,
+                                        "completed": completed,
+                                        "total": total,
+                                        "message": f"{c_page.filename} failed: {err}",
+                                    }
+                                )
+                        else:
+                            if summary_out:
+                                lbl = ", ".join(p.filename for p in g_pages)
+                                rolling_history.append(f"[{lbl}] {summary_out.strip()}")
+                                if len(rolling_history) > 5:
+                                    rolling_history = rolling_history[-5:]
+                            for c_page in g_pages:
+                                c_page.status = "review"
+                                completed += 1
+                                self._save_page_update(project.id, c_page)
+                                job.emit(
+                                    {
+                                        "type": "page_done",
+                                        "pageId": c_page.id,
+                                        "filename": c_page.filename,
+                                        "completed": completed,
+                                        "total": total,
+                                        "regionCount": len(
+                                            [r for r in c_page.regions if not r.deleted]
+                                        ),
+                                    }
+                                )
+                    finally:
+                        sem.release()
+
+                producer_task = asyncio.create_task(_vision_producer())
+                try:
+                    carry_page: Optional[PageRecord] = None
+                    producer_done = False
+                    while not (producer_done and carry_page is None):
+                        if job.cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        if carry_page is not None:
+                            first_page: Optional[PageRecord] = carry_page
+                            carry_page = None
+                        else:
+                            first_page = await vision_queue.get()
+                            if first_page is None:
+                                producer_done = True
+                                break
+
+                        group_pages = [first_page]
+                        if is_cli and cli_unit > 1:
+                            while len(group_pages) < cli_unit and not producer_done:
+                                nxt = await vision_queue.get()
+                                if nxt is None:
+                                    producer_done = True
+                                    break
+                                if can_append_to_cli_batch(
+                                    group_pages,
+                                    nxt,
+                                    cli_unit,
+                                    eff_config.pageContextMode,
+                                    project.sourceLanguage,
+                                ):
+                                    group_pages.append(nxt)
+                                else:
+                                    carry_page = nxt
+                                    break
+
+                        await sem.acquire()
+                        worker_tasks.append(asyncio.create_task(_run_worker(group_pages)))
+
+                    if worker_tasks:
+                        await asyncio.gather(*worker_tasks)
+                    await producer_task
+                finally:
+                    if not producer_task.done():
+                        producer_task.cancel()
+                        try:
+                            await producer_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    for wt in worker_tasks:
+                        if not wt.done():
+                            wt.cancel()
+                    if worker_tasks:
+                        await asyncio.gather(*worker_tasks, return_exceptions=True)
+            else:
+                # Pipeline prefetch: while the current chunk waits on the LLM API over the network,
+                # pre-run local vision + cleaning for the next chunk on a single background worker thread!
+                prefetch_task: Optional[
+                    asyncio.Task[
+                        tuple[dict[str, tuple[str, list[TextRegion]]], dict[str, Exception]]
+                    ]
+                ] = None
+                prefetch_start: int = -1
+
+                async def _prefetch_chunk(
+                    pages_to_prep: list[PageRecord],
+                ) -> tuple[dict[str, tuple[str, list[TextRegion]]], dict[str, Exception]]:
+                    results: dict[str, tuple[str, list[TextRegion]]] = {}
+                    errors: dict[str, Exception] = {}
+                    for np_page in pages_to_prep:
+                        if job.cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        needs_v = (not req.skipVision) and (
+                            (not req.retranslateOnly) or (not np_page.cleanedFile) or (not np_page.regions)
+                        )
+                        if not needs_v:
+                            continue
+                        try:
+                            cleaned_rel, regs = await asyncio.to_thread(
+                                self._run_vision_for_page,
+                                project.id,
+                                np_page.id,
+                                np_page.filename,
+                                np_page.originalFile,
+                                project.readingDirection,
+                                copy.deepcopy(project.defaultStyle),
+                                job,
+                                req.translator.detectionScope,
+                                False,
+                                project.sourceLanguage,
+                            )
+                            results[np_page.id] = (cleaned_rel, regs)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as pf_exc:
+                            # Isolate single-page vision error so remaining pages in the chunk still succeed
+                            errors[np_page.id] = pf_exc
+                    return results, errors
+
+                # Process sequentially (with optional RPM pacing delay and safe bubble-capped CLI batching)
+                try:
+                    eff_glossary, eff_config = self._resolve_glossary_and_config(
+                        project, req.translator
+                    )
+                    prefetched_cache: dict[str, tuple[str, list[TextRegion]]] = {}
+                    prefetched_err_cache: dict[str, Exception] = {}
+                    start = 0
+                    while start < total:
+                        if job.cancel_event.is_set():
+                            raise asyncio.CancelledError()
+
+                        if start > 0 and req.translator.requestDelaySec > 0:
+                            job.emit(
+                                {
+                                    "type": "stage",
+                                    "pageId": target_pages[start].id,
+                                    "stage": "pace",
+                                    "message": f"Pacing API requests ({req.translator.requestDelaySec:.1f}s cooldown)...",
+                                }
+                            )
+                            await sleep_cancellable(req.translator.requestDelaySec, job.cancel_event)
+
+                        if prefetch_task is not None and prefetch_start == start:
+                            active_prefetch = prefetch_task
+                            prefetch_task = None
+                            prefetch_start = -1
+                            pf_map, pf_err = await active_prefetch
+                            prefetched_cache.update(pf_map)
+                            prefetched_err_cache.update(pf_err)
+
+                        raw_chunk = target_pages[start : start + batch_size]
+                        start += len(raw_chunk)
+
+                        try:
+                            ready_pages: list[PageRecord] = []
+                            for page in raw_chunk:
+                                if job.cancel_event.is_set():
+                                    raise asyncio.CancelledError()
+                                page.status = "processing"
+                                page.error = None
+                                self._save_page_update(project.id, page)
+
+                                if page.id in prefetched_err_cache:
+                                    v_exc = prefetched_err_cache.pop(page.id)
+                                    page.status = "error"
+                                    page.error = str(v_exc)
+                                    failed_pages += 1
+                                    completed += 1
+                                    self._save_page_update(project.id, page)
+                                    job.emit(
+                                        {
+                                            "type": "page_error",
+                                            "pageId": page.id,
+                                            "filename": page.filename,
+                                            "completed": completed,
+                                            "total": total,
+                                            "message": f"{page.filename} failed: {v_exc}",
+                                        }
+                                    )
+                                    if total == 1:
+                                        raise v_exc
+                                    continue
+
+                                if page.id in prefetched_cache:
+                                    page.cleanedFile, page.regions = prefetched_cache.pop(page.id)
+                                    self._save_page_update(project.id, page)
+                                    ready_pages.append(page)
+                                else:
+                                    should_run_vision = (not req.skipVision) and (
+                                        (not req.retranslateOnly)
+                                        or (not page.cleanedFile)
+                                        or (not page.regions)
+                                    )
+                                    if should_run_vision:
+                                        try:
+                                            cleaned_rel, regs = await asyncio.to_thread(
+                                                self._run_vision_for_page,
+                                                project.id,
+                                                page.id,
+                                                page.filename,
+                                                page.originalFile,
+                                                project.readingDirection,
+                                                copy.deepcopy(project.defaultStyle),
+                                                job,
+                                                req.translator.detectionScope,
+                                                True,
+                                                project.sourceLanguage,
+                                            )
+                                            page.cleanedFile = cleaned_rel
+                                            page.regions = regs
+                                            self._save_page_update(project.id, page)
+                                        except asyncio.CancelledError:
+                                            raise
+                                        except Exception as v_exc:
+                                            page.status = "error"
+                                            page.error = str(v_exc)
+                                            failed_pages += 1
+                                            completed += 1
+                                            self._save_page_update(project.id, page)
+                                            job.emit(
+                                                {
+                                                    "type": "page_error",
+                                                    "pageId": page.id,
+                                                    "filename": page.filename,
+                                                    "completed": completed,
+                                                    "total": total,
+                                                    "message": f"{page.filename} failed: {v_exc}",
+                                                }
+                                            )
+                                            if total == 1:
+                                                raise
+                                            continue
+                                    ready_pages.append(page)
+
+                            if not ready_pages:
+                                continue
+
+                            # Optional Vision-LLM fallback for low-confidence crops
+                            for page in ready_pages:
+                                for reg in page.regions:
+                                    if job.cancel_event.is_set():
+                                        raise asyncio.CancelledError()
+                                    if reg.deleted:
+                                        continue
+                                    await self._maybe_vision_fallback(
+                                        project, page, reg, req.translator
+                                    )
+
+                            # Start background vision prefetch for the NEXT chunk right before awaiting LLM!
+                            if (
+                                start < total
+                                and prefetch_task is None
+                                and not req.skipVision
+                                and not job.cancel_event.is_set()
+                            ):
+                                next_chunk = target_pages[start : start + batch_size]
+                                prefetch_start = start
+                                prefetch_task = asyncio.create_task(_prefetch_chunk(next_chunk))
+
+                            # Partition ready_pages into bubble-capped CLI sub-batches (no-op for cloud/1-page)
+                            sub_batches: list[list[PageRecord]] = []
+                            for pg in ready_pages:
+                                if (
+                                    sub_batches
+                                    and is_cli
+                                    and cli_unit > 1
+                                    and can_append_to_cli_batch(
+                                        sub_batches[-1],
+                                        pg,
+                                        cli_unit,
+                                        eff_config.pageContextMode,
+                                        project.sourceLanguage,
+                                    )
+                                ):
+                                    sub_batches[-1].append(pg)
+                                else:
+                                    sub_batches.append([pg])
+
+                            for chunk_pages in sub_batches:
+                                page_names = ", ".join(p.filename for p in chunk_pages)
+                                b_count = sum(
+                                    1
+                                    for p in chunk_pages
+                                    for r in p.regions
+                                    if not r.deleted
+                                    and (r.englishText.strip() or project.sourceLanguage == "my")
+                                )
+                                if b_count > 0:
+                                    job.emit(
+                                        {
+                                            "type": "stage",
+                                            "pageId": chunk_pages[0].id,
+                                            "stage": "translate",
+                                            "message": f"Translating {b_count} bubble(s) ({page_names}) via {req.translator.provider}...",
+                                        }
+                                    )
+                                    g_pages, new_summary, err = await _translate_page_group(
+                                        chunk_pages, eff_glossary, eff_config
+                                    )
+                                    if err is not None:
+                                        raise err
+                                    if new_summary:
+                                        rolling_history.append(
+                                            f"[{page_names}] {new_summary.strip()}"
+                                        )
+                                        if len(rolling_history) > 5:
+                                            rolling_history = rolling_history[-5:]
+
+                                for page in chunk_pages:
+                                    page.status = "review"
+                                    completed += 1
+                                    self._save_page_update(project.id, page)
+                                    job.emit(
+                                        {
+                                            "type": "page_done",
+                                            "pageId": page.id,
+                                            "filename": page.filename,
+                                            "completed": completed,
+                                            "total": total,
+                                            "regionCount": len(
+                                                [r for r in page.regions if not r.deleted]
+                                            ),
+                                        }
+                                    )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as page_exc:
+                            for page in raw_chunk:
+                                if page.status in ("review", "error"):
+                                    continue
                                 page.status = "error"
-                                page.error = str(v_exc)
+                                page.error = str(page_exc)
                                 failed_pages += 1
                                 completed += 1
                                 self._save_page_update(project.id, page)
@@ -990,414 +1493,18 @@ class PipelineOrchestrator:
                                         "filename": page.filename,
                                         "completed": completed,
                                         "total": total,
-                                        "message": f"{page.filename} failed: {v_exc}",
+                                        "message": f"{page.filename} failed: {page_exc}",
                                     }
                                 )
-                                if total == 1:
-                                    raise v_exc
-                                continue
-
-                            if page.id in prefetched_map:
-                                page.cleanedFile, page.regions = prefetched_map[page.id]
-                                self._save_page_update(project.id, page)
-                                ready_pages.append(page)
-                            else:
-                                should_run_vision = (not req.skipVision) and (
-                                    (not req.retranslateOnly)
-                                    or (not page.cleanedFile)
-                                    or (not page.regions)
-                                )
-                                if should_run_vision:
-                                    try:
-                                        cleaned_rel, regs = await asyncio.to_thread(
-                                            self._run_vision_for_page,
-                                            project.id,
-                                            page.id,
-                                            page.filename,
-                                            page.originalFile,
-                                            project.readingDirection,
-                                            copy.deepcopy(project.defaultStyle),
-                                            job,
-                                            req.translator.detectionScope,
-                                            True,
-                                            project.sourceLanguage,
-                                        )
-                                        page.cleanedFile = cleaned_rel
-                                        page.regions = regs
-                                        self._save_page_update(project.id, page)
-                                    except asyncio.CancelledError:
-                                        raise
-                                    except Exception as v_exc:
-                                        page.status = "error"
-                                        page.error = str(v_exc)
-                                        failed_pages += 1
-                                        completed += 1
-                                        self._save_page_update(project.id, page)
-                                        job.emit(
-                                            {
-                                                "type": "page_error",
-                                                "pageId": page.id,
-                                                "filename": page.filename,
-                                                "completed": completed,
-                                                "total": total,
-                                                "message": f"{page.filename} failed: {v_exc}",
-                                            }
-                                        )
-                                        if total == 1:
-                                            raise
-                                        continue
-                                ready_pages.append(page)
-
-                        if not ready_pages:
-                            continue
-                        chunk_pages = ready_pages
-
-                        # 2. Optional Vision-LLM fallback for low-confidence crops
-                        items_to_translate: list[tuple[PageRecord, TextRegion]] = []
-                        for page in chunk_pages:
-                            for reg in page.regions:
-                                if job.cancel_event.is_set():
-                                    raise asyncio.CancelledError()
-                                if reg.deleted:
-                                    continue
-                                handled_by_vision = await self._maybe_vision_fallback(
-                                    project, page, reg, req.translator
-                                )
-                                if not handled_by_vision and (
-                                    reg.englishText.strip() or project.sourceLanguage == "my"
-                                ):
-                                    items_to_translate.append((page, reg))
-
-                        # Start background vision prefetch for the NEXT chunk right before awaiting the LLM API!
-                        next_start = start + batch_size
-                        if (
-                            next_start < total
-                            and prefetch_task is None
-                            and not req.skipVision
-                            and not job.cancel_event.is_set()
-                        ):
-                            next_chunk = target_pages[next_start : next_start + batch_size]
-                            prefetch_start = next_start
-                            prefetch_task = asyncio.create_task(_prefetch_chunk(next_chunk))
-
-                        # 3. Context-aware English -> Burmese batch translation (with live retry updates)
-                        if use_parallel_wave and len(chunk_pages) > cli_unit:
-                            # Fast 2x/3x parallel mode for BOTH Cloud APIs AND Local CLIs (agy/codex/claude):
-                            # Each worker runs in its own isolated scratch workspace / API call concurrently!
-                            eff_glossary, eff_config = self._resolve_glossary_and_config(
-                                project, req.translator
-                            )
-                            rolling_snapshot = "\n".join(rolling_history[-5:])
-                            worker_groups = [
-                                chunk_pages[i : i + cli_unit]
-                                for i in range(0, len(chunk_pages), cli_unit)
-                            ]
-                            page_names = ", ".join(p.filename for p in chunk_pages)
-                            job.emit(
-                                {
-                                    "type": "stage",
-                                    "pageId": chunk_pages[0].id,
-                                    "stage": "translate",
-                                    "message": f"Translating {len(chunk_pages)} pages ({len(worker_groups)}× parallel: {page_names}) via {req.translator.provider}...",
-                                }
-                            )
-
-                            async def _translate_worker_group(
-                                group_pages: list[PageRecord],
-                            ) -> tuple[list[PageRecord], Optional[str], Optional[Exception]]:
-                                g_pairs = [
-                                    (pg, reg)
-                                    for pg, reg in items_to_translate
-                                    if any(gp.id == pg.id for gp in group_pages)
-                                ]
-                                if not g_pairs:
-                                    return group_pages, None, None
-                                try:
-                                    g_items = [
-                                        TranslationItem(
-                                            id=r.id,
-                                            english=(
-                                                r.englishText.strip()
-                                                or "[Read text directly from numbered box in page image]"
-                                            ),
-                                            region_type=r.regionType,
-                                        )
-                                        for _, r in g_pairs
-                                    ]
-                                    g_context = self._build_chapter_context(
-                                        project, group_pages[0], rolling_summary=rolling_snapshot
-                                    )
-                                    g_kwargs: dict[str, Any] = {
-                                        "items": g_items,
-                                        "config": eff_config,
-                                        "tone": project.tone,
-                                        "glossary": eff_glossary,
-                                        "context_summary": g_context,
-                                        "cancel_event": job.cancel_event,
-                                    }
-                                    if not is_cli:
-                                        g_kwargs["on_retry"] = (
-                                            lambda msg, pid=group_pages[0].id: job.emit(
-                                                {
-                                                    "type": "stage",
-                                                    "pageId": pid,
-                                                    "stage": "retry",
-                                                    "message": msg,
-                                                }
-                                            )
-                                        )
-                                        g_regs_only = [r for _, r in g_pairs]
-                                        if (
-                                            len(group_pages) == 1
-                                            and req.translator.provider
-                                            in ("gemini", "openai", "claude", "openrouter")
-                                            and self._should_attach_page_image(
-                                                g_regs_only,
-                                                eff_config.pageContextMode,
-                                                project.sourceLanguage,
-                                            )
-                                        ):
-                                            p_jpg = await asyncio.to_thread(
-                                                self._build_page_context_jpeg,
-                                                project.id,
-                                                group_pages[0],
-                                                g_regs_only,
-                                            )
-                                            if p_jpg:
-                                                g_kwargs["page_image_jpeg"] = p_jpg
-                                    elif req.translator.provider == "cli_agy":
-                                        staged_images: list[tuple[str, bytes]] = []
-                                        offset = 1
-                                        for p_idx, c_page in enumerate(group_pages, start=1):
-                                            c_regs = [
-                                                reg for pg, reg in g_pairs if pg.id == c_page.id
-                                            ]
-                                            if not c_regs:
-                                                continue
-                                            if self._should_attach_page_image(
-                                                c_regs,
-                                                eff_config.pageContextMode,
-                                                project.sourceLanguage,
-                                            ):
-                                                p_jpg = await asyncio.to_thread(
-                                                    self._build_page_context_jpeg,
-                                                    project.id,
-                                                    c_page,
-                                                    c_regs,
-                                                    offset,
-                                                )
-                                                if p_jpg:
-                                                    staged_images.append((f"page_{p_idx}.jpg", p_jpg))
-                                            offset += len(c_regs)
-                                        if staged_images:
-                                            g_kwargs["page_images"] = staged_images
-
-                                    tr_list, summary_out = await translator.translate_batch(
-                                        **g_kwargs
-                                    )
-                                    by_id_p = {t.id: t.burmese for t in tr_list}
-                                    for _, r in g_pairs:
-                                        if r.id in by_id_p and by_id_p[r.id]:
-                                            r.burmeseText = by_id_p[r.id]
-                                    return group_pages, summary_out, None
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as exc:
-                                    return group_pages, None, exc
-
-                            wave_results = await asyncio.gather(
-                                *(_translate_worker_group(grp) for grp in worker_groups)
-                            )
-                            for group_pages, summary_out, err in wave_results:
-                                if err is not None:
-                                    for c_page in group_pages:
-                                        c_page.status = "error"
-                                        c_page.error = str(err)
-                                        failed_pages += 1
-                                        completed += 1
-                                        self._save_page_update(project.id, c_page)
-                                        job.emit(
-                                            {
-                                                "type": "page_error",
-                                                "pageId": c_page.id,
-                                                "filename": c_page.filename,
-                                                "completed": completed,
-                                                "total": total,
-                                                "message": f"{c_page.filename} failed: {err}",
-                                            }
-                                        )
-                                else:
-                                    if summary_out:
-                                        lbl = ", ".join(p.filename for p in group_pages)
-                                        rolling_history.append(f"[{lbl}] {summary_out.strip()}")
-                                        if len(rolling_history) > 5:
-                                            rolling_history = rolling_history[-5:]
-                                    for c_page in group_pages:
-                                        c_page.status = "review"
-                                        completed += 1
-                                        self._save_page_update(project.id, c_page)
-                                        job.emit(
-                                            {
-                                                "type": "page_done",
-                                                "pageId": c_page.id,
-                                                "filename": c_page.filename,
-                                                "completed": completed,
-                                                "total": total,
-                                                "regionCount": len(
-                                                    [r for r in c_page.regions if not r.deleted]
-                                                ),
-                                            }
-                                        )
-                            continue
-
-                        if items_to_translate:
-                            page_names = ", ".join(p.filename for p in chunk_pages)
-                            job.emit(
-                                {
-                                    "type": "stage",
-                                    "pageId": chunk_pages[0].id,
-                                    "stage": "translate",
-                                    "message": f"Translating {len(items_to_translate)} bubble(s) ({page_names}) via {req.translator.provider}...",
-                                }
-                            )
-                            batch_items = [
-                                TranslationItem(
-                                    id=reg.id,
-                                    english=(
-                                        reg.englishText.strip()
-                                        or "[Read text directly from numbered box in page image]"
-                                    ),
-                                    region_type=reg.regionType,
-                                )
-                                for _, reg in items_to_translate
-                            ]
-
-                            rolling_context_str = "\n".join(rolling_history[-5:])
-                            rich_context = self._build_chapter_context(
-                                project, chunk_pages[0], rolling_summary=rolling_context_str
-                            )
-                            eff_glossary, eff_config = self._resolve_glossary_and_config(
-                                project, req.translator
-                            )
-                            kwargs: dict[str, Any] = {
-                                "items": batch_items,
-                                "config": eff_config,
-                                "tone": project.tone,
-                                "glossary": eff_glossary,
-                                "context_summary": rich_context,
-                                "cancel_event": job.cancel_event,
-                            }
-                            if not is_cli:
-                                kwargs["on_retry"] = lambda msg, pid=chunk_pages[0].id: job.emit(
-                                    {
-                                        "type": "stage",
-                                        "pageId": pid,
-                                        "stage": "retry",
-                                        "message": msg,
-                                    }
-                                )
-                                seq_regs = [reg for _, reg in items_to_translate]
-                                if (
-                                    len(chunk_pages) == 1
-                                    and req.translator.provider
-                                    in ("gemini", "openai", "claude", "openrouter")
-                                    and self._should_attach_page_image(
-                                        seq_regs,
-                                        eff_config.pageContextMode,
-                                        project.sourceLanguage,
-                                    )
-                                ):
-                                    page_jpg = await asyncio.to_thread(
-                                        self._build_page_context_jpeg,
-                                        project.id,
-                                        chunk_pages[0],
-                                        seq_regs,
-                                    )
-                                    if page_jpg:
-                                        kwargs["page_image_jpeg"] = page_jpg
-                            elif req.translator.provider == "cli_agy":
-                                # Stage numbered page JPEGs into agy's isolated scratch workspace
-                                # so agy visually reads exact bubble lettering and fixes OCR typos!
-                                staged_images: list[tuple[str, bytes]] = []
-                                offset = 1
-                                for p_idx, c_page in enumerate(chunk_pages, start=1):
-                                    c_regs = [reg for pg, reg in items_to_translate if pg.id == c_page.id]
-                                    if not c_regs:
-                                        continue
-                                    if self._should_attach_page_image(
-                                        c_regs,
-                                        eff_config.pageContextMode,
-                                        project.sourceLanguage,
-                                    ):
-                                        p_jpg = await asyncio.to_thread(
-                                            self._build_page_context_jpeg,
-                                            project.id,
-                                            c_page,
-                                            c_regs,
-                                            offset,
-                                        )
-                                        if p_jpg:
-                                            staged_images.append((f"page_{p_idx}.jpg", p_jpg))
-                                    offset += len(c_regs)
-                                if staged_images:
-                                    kwargs["page_images"] = staged_images
-
-                            translated_list, new_summary = await translator.translate_batch(**kwargs)
-                            by_id = {t.id: t.burmese for t in translated_list}
-                            if new_summary:
-                                page_label = ", ".join(p.filename for p in chunk_pages)
-                                rolling_history.append(f"[{page_label}] {new_summary.strip()}")
-                                if len(rolling_history) > 5:
-                                    rolling_history = rolling_history[-5:]
-
-                            for _, reg in items_to_translate:
-                                if reg.id in by_id and by_id[reg.id]:
-                                    reg.burmeseText = by_id[reg.id]
-
-                        for page in chunk_pages:
-                            page.status = "review"
-                            completed += 1
-                            self._save_page_update(project.id, page)
-                            job.emit(
-                                {
-                                    "type": "page_done",
-                                    "pageId": page.id,
-                                    "filename": page.filename,
-                                    "completed": completed,
-                                    "total": total,
-                                    "regionCount": len([r for r in page.regions if not r.deleted]),
-                                }
-                            )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as page_exc:
-                        # Isolate single-page failure so remaining pages in Translate All still complete!
-                        for page in chunk_pages:
-                            page.status = "error"
-                            page.error = str(page_exc)
-                            failed_pages += 1
-                            completed += 1
-                            self._save_page_update(project.id, page)
-                            job.emit(
-                                {
-                                    "type": "page_error",
-                                    "pageId": page.id,
-                                    "filename": page.filename,
-                                    "completed": completed,
-                                    "total": total,
-                                    "message": f"{page.filename} failed: {page_exc}",
-                                }
-                            )
-                        # If only 1 page was requested, surface as job error
-                        if total == 1:
-                            raise
-            finally:
-                if prefetch_task is not None and not prefetch_task.done():
-                    prefetch_task.cancel()
-                    try:
-                        await prefetch_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                            if total == 1:
+                                raise
+                finally:
+                    if prefetch_task is not None and not prefetch_task.done():
+                        prefetch_task.cancel()
+                        try:
+                            await prefetch_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
 
             succeeded = total - failed_pages
             done_msg = (

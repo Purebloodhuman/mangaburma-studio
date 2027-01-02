@@ -7,13 +7,20 @@ Translate **any-to-any (both ways)** across 5 languages with zero login:
 
 ## Download (Windows & macOS)
 Grab a ready-to-run build from the [Releases](../../releases) page — no Python or Node.js installation required:
-- **Windows Installer:** `Mango.Studio_0.3.1_x64-setup.exe`
-- **Windows Portable (No Install):** `Mango-Studio-v0.3.1-windows-x64-portable.zip` (unzip & run)
-- **macOS (Apple Silicon):** `Mango.Studio_0.3.1_aarch64.dmg`
+- **Windows Installer:** `Mango.Studio_0.3.2_x64-setup.exe`
+- **Windows Portable (No Install):** `Mango-Studio-v0.3.2-windows-x64-portable.zip` (unzip & run)
+- **macOS (Apple Silicon):** `Mango.Studio_0.3.2_aarch64.dmg`
 
 > **Upgrading from legacy MangaBurma Studio (`v0.2.x`–`v0.3.0`)?** Download & run the `Mango.Studio` installer once — your existing chapters, glossaries, API keys, and settings migrate automatically on first launch (you can then uninstall the old MangaBurma Studio entry). All future Mango Studio releases update in 1 click inside the app, and releases stay hidden as drafts until all installers and `latest.json` finish building.
 
-## Highlights (v0.3.1)
+## Highlights (v0.3.2)
+- **Faster Translation & Local Vision Pipeline:**
+  - **Rolling Parallel Worker Pool & Smart CLI Batching:** Replaces fixed wave barriers with a rolling `Semaphore` queue (up to `4×` for local CLIs, `6×` for Cloud APIs), packs `2–3` clean pages per CLI call with a safe **26-bubble cap** (`Settings → Pipeline`), and trims redundant `auto` page-image attachments so clean pages stay fast text-only.
+  - **2.4× Faster Local OCR & Cleaner Results:** Skips redundant full-bubble crop OCR after padding trims, uses fast rec-only strip OCR for recovered bubble edges, and adds early-exit for rotated vertical margin strips.
+- **Upgraded Speech Bubble Detection:**
+  - Prevents opposite-polarity banners and adjacent bubbles from merging, cleanly splits figure-8 touching double bubbles with fast half-line re-OCR, rescues oversize multi-bubble clusters instead of dropping them, and filters stray tiny noise symbols (`0`, `O`, `)`, `///`, single-letter fragments).
+- **Windows File-Lock Resilience:**
+  - Adds retrying `atomic_replace` (`WinError 5` / `WinError 32`) and locking across project/glossary/PNG/model saves so concurrent parallel workers never collide on Windows.
 - **Both-Way Multi-Language Support (20 Language Pairs):**
   - Pick any **Source ⇄ Target** pair across **English**, **Burmese (Myanmar Unicode)**, **Japanese**, **Chinese (Simplified)**, and **Chinese (Traditional)** on Home, in the Editor toolbar, or as your global default in **Settings → Pipeline**.
   - **Built on an extensible language registry** designed so more languages (Korean, Thai, Spanish, etc.) can be added effortlessly in future releases.

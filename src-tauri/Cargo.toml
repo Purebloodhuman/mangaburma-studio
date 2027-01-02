@@ -1,6 +1,6 @@
 [package]
 name = "mango-studio"
-version = "0.3.1"
+version = "0.3.2"
 description = "Multi-Language Both-Way Manga Translator & Typesetting Desktop Studio"
 authors = ["Mango Studio"]
 edition = "2021"

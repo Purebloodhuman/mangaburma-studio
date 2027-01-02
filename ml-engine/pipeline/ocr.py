@@ -232,6 +232,51 @@ class RapidOCREngine(BaseOCR):
             confidence=round(avg_conf, 4),
         )
 
+    def recognize_line(self, crop_bgr: np.ndarray, source_lang: str = "en") -> OCRResult:
+        """
+        Fast rec-only OCR (~10-15ms) for an already-cropped single horizontal text line
+        (skips DBNet detection to avoid 1.5s+ overhead and out-of-order sub-word splits).
+        """
+        if (
+            crop_bgr is None
+            or crop_bgr.size == 0
+            or crop_bgr.shape[0] < 4
+            or crop_bgr.shape[1] < 4
+        ):
+            return OCRResult(text="", confidence=0.0)
+
+        engine = self._get_engine(source_lang)
+        try:
+            with self._lock:
+                result, _ = engine(crop_bgr, use_det=False, use_cls=False, use_rec=True)
+        except Exception:
+            return OCRResult(text="", confidence=0.0)
+        if not result:
+            return OCRResult(text="", confidence=0.0)
+
+        lines: list[str] = []
+        scores: list[float] = []
+        for item in result:
+            if not item:
+                continue
+            if len(item) == 2:
+                text, score = str(item[0]).strip(), float(item[1])
+            elif len(item) >= 3:
+                text, score = str(item[1]).strip(), float(item[2])
+            else:
+                continue
+            if text:
+                lines.append(text)
+                scores.append(score)
+
+        if not lines:
+            return OCRResult(text="", confidence=0.0)
+        avg_conf = sum(scores) / len(scores)
+        return OCRResult(
+            text=clean_ocr_text(lines, source_lang=source_lang),
+            confidence=round(avg_conf, 4),
+        )
+
     def recognize_rotated(
         self, crop_bgr: np.ndarray, source_lang: str = "en"
     ) -> tuple[OCRResult, float]:
@@ -242,9 +287,19 @@ class RapidOCREngine(BaseOCR):
         Returns (best_ocr_result, canvas_rotation_degrees).
         """
         ccw = cv2.rotate(crop_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        cw = cv2.rotate(crop_bgr, cv2.ROTATE_90_CLOCKWISE)
-
         res_cw_text = self.recognize(ccw, source_lang=source_lang)  # original text was +90° CW
+
+        # Early-exit when the first upright pass already finds crisp text, skipping the 2nd full OCR pass (~2x faster)
+        if source_lang in ("ja", "zh-Hans", "zh-Hant"):
+            cjk_count = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", res_cw_text.text))
+            if res_cw_text.confidence >= 0.85 and cjk_count >= 3:
+                return res_cw_text, 90.0
+        else:
+            eng_words = re.findall(r"[A-Za-z]{2,}", res_cw_text.text)
+            if res_cw_text.confidence >= 0.85 and len(eng_words) >= 2:
+                return res_cw_text, 90.0
+
+        cw = cv2.rotate(crop_bgr, cv2.ROTATE_90_CLOCKWISE)
         res_ccw_text = self.recognize(cw, source_lang=source_lang)  # original text was -90° CCW
 
         def score(r: OCRResult) -> float:
